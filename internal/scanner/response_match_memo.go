@@ -1,0 +1,305 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
+)
+
+// responseMatchMemo reuses only proven empty pattern results within one response
+// scan. Core and configured patterns often repeat the same regex on the exact
+// same normalized bytes. Positive results, attribution, spans, suppression and
+// redaction are never cached here. The existing cross-request verdict cache is
+// independent of this request-local optimization.
+//
+// Calls are sequential; the underlying matcher joins its workers before this
+// object is read or written again. A Scanner never retains or shares the memo.
+type responseMatchMemo struct {
+	outboundMatch func(*compiledPattern, string) []ResponseMatch
+	outboundErr   func() error
+	views         map[string]map[responseNegativeKey]struct{}
+	filterViews   map[string]*responsePreFilterView
+	derivedBytes  int
+	bytes         int
+	entries       int
+	matchingRoot  *matchingView
+	chainWindows  *responseChainWindowMemo
+	buffers       *responseMatchingBuffers
+	normalized    [matchingVowel + 1]responseNormalizedView
+	deltaParent   *responseDeltaParent
+	deltaProof    responseDeltaProof
+	deltaViews    [matchingVowel + 1]*responseDeltaView
+	deltaReady    [matchingVowel + 1]bool
+}
+
+func (m *responseMatchMemo) outboundError() error {
+	if m == nil || m.outboundErr == nil {
+		return nil
+	}
+	return m.outboundErr()
+}
+
+// releaseMatchingViews drops every view borrowing the walk's scratch buffers.
+// Only negative pattern proofs can outlive this call. Call it after the
+// matcher joins its workers and before the next memo can index into the buffers.
+func (m *responseMatchMemo) releaseMatchingViews() {
+	if m != nil && m.buffers != nil {
+		m.matchingRoot = nil
+		m.buffers = nil
+	}
+}
+
+type responseNormalizedView struct {
+	source, text string
+	ready        bool
+}
+
+// Core and configured passes consume the same normalization of the same
+// bytes. Keep one result per transform within their shared scan.
+func (m *responseMatchMemo) normalize(text string, kind matchingTransform) string {
+	if m == nil {
+		return normalizeResponseMatchingView(text, kind)
+	}
+	view := &m.normalized[kind]
+	if view.ready && view.source == text {
+		return view.text
+	}
+	var normalized string
+	var mapped bool
+	if kind == matchingLeet || kind == matchingVowel {
+		normalized, mapped = m.normalizeDelta(text, kind)
+	}
+	if !mapped {
+		normalized = normalizeResponseMatchingView(text, kind)
+	}
+	*view = responseNormalizedView{text, normalized, true}
+	// A no-op pass can reuse the exact-byte proof from an earlier pass.
+	// Each lookup still requires the identical pattern and literal gate.
+	m.deltaProof[kind] = m.views[normalized]
+	return view.text
+}
+
+func (m *responseMatchMemo) normalizeDelta(text string, kind matchingTransform) (string, bool) {
+	primary := m.deltaViews[matchingPrimary]
+	if primary == nil || m.normalized[matchingPrimary].text != text || len(m.deltaParent.proof[kind]) == 0 {
+		return "", false
+	}
+	parent := m.deltaParent.matchingText(kind)
+	mapped, ok := mapResponseNormalizedEdits(kind, text, parent, primary)
+	if ok {
+		m.deltaViews[kind] = newResponseDeltaView(m.deltaParent.proof[kind], parent, primary.edits)
+		m.deltaReady[kind] = true
+	}
+	return mapped, ok
+}
+
+func normalizeResponseMatchingView(text string, kind matchingTransform) string {
+	switch kind {
+	case matchingPrimary:
+		return normalize.ForMatching(text)
+	case matchingSpaced:
+		return normalize.ForMatchingSpaced(text)
+	case matchingLeet:
+		return normalize.Leetspeak(text)
+	case matchingVowel:
+		return normalize.FoldVowels(text)
+	default:
+		return text
+	}
+}
+
+type responseNegativeKey struct {
+	regex      string
+	companions bool
+	literals   string
+}
+
+const (
+	responseMemoMinBytes   = 4096
+	responseMemoMaxBytes   = 16 << 20
+	responseMemoMaxViews   = 8
+	responseMemoMaxEntries = 512
+)
+
+func newResponseMatchMemo(size int) *responseMatchMemo {
+	if size < responseMemoMinBytes || size > responseMemoMaxBytes {
+		return nil
+	}
+	return &responseMatchMemo{views: make(map[string]map[responseNegativeKey]struct{})}
+}
+
+func responseNegativePatternKey(p *compiledPattern) (responseNegativeKey, bool) {
+	// Equal expression text alone does not establish the same syntax mode for
+	// arbitrary regex objects. Only immutable response regexes built by our
+	// regexp.Compile path can participate. Required-literal gates are part of
+	// the identity: their negative means this exact matching pipeline was empty,
+	// not necessarily that the standalone expression was empty.
+	if p.responseMemoRegexp == nil || p.responseMemoRegexp != p.re {
+		return responseNegativeKey{}, false
+	}
+	var literals strings.Builder
+	for _, literal := range p.requiredLiteralsAny {
+		literals.WriteString(strconv.Itoa(len(literal)))
+		literals.WriteByte(':')
+		literals.WriteString(literal)
+	}
+	return responseNegativeKey{regex: p.re.String(), companions: hasExternalTransferCompanions(p), literals: literals.String()}, true
+}
+
+func (m *responseMatchMemo) matchingView(kind matchingTransform, text string, program *matchingLiterals) *matchingView {
+	if m == nil || program == nil {
+		return nil
+	}
+	if kind != matchingPrimary {
+		return m.matchingRoot.transformed(kind, text)
+	}
+	if m.matchingRoot == nil {
+		m.matchingRoot = newMatchingView(text, program)
+	}
+	if root := m.matchingRoot; root != nil && root.text == text && root.program == program {
+		return root
+	}
+	return nil
+}
+
+func (m *responseMatchMemo) matchTransformed(pf *responsePreFilter, patterns []*compiledPattern, content string, program *matchingLiterals, kind matchingTransform) []ResponseMatch {
+	var delta *responseDeltaView
+	if m != nil && m.deltaParent != nil {
+		if !m.deltaReady[kind] {
+			m.deltaViews[kind] = m.deltaParent.view(kind, content)
+			m.deltaReady[kind] = true
+		}
+		delta = m.deltaViews[kind]
+	}
+	positions := m.matchingView(kind, content, program)
+	if positions != nil {
+		positions.responseChainWindows = m.chainWindows
+		if m.buffers != nil {
+			positions.responseBuffers = &m.buffers.views[kind]
+		}
+	}
+	result := m.matchPositioned(pf, patterns, content, positions, delta)
+	if m != nil {
+		m.deltaProof[kind] = m.views[content]
+	}
+	return result
+}
+
+func (m *responseMatchMemo) match(pf *responsePreFilter, patterns []*compiledPattern, content string) []ResponseMatch {
+	return m.matchPositioned(pf, patterns, content, nil, nil)
+}
+
+func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*compiledPattern, content string, positions *matchingView, delta *responseDeltaView) []ResponseMatch {
+	if m.outboundError() != nil {
+		return nil
+	}
+	if m == nil || len(content) < responseMemoMinBytes || len(content) > responseMemoMaxBytes {
+		return matchPatternsPreFiltered(pf, patterns, content)
+	}
+	// String keys compare exact bytes, with no digest collision assumption.
+	known := m.views[content]
+	remaining := patterns
+	remainingFilter := pf
+	if len(known) > 0 {
+		remaining = make([]*compiledPattern, 0, len(patterns))
+		if pf != nil {
+			remainingFilter = &responsePreFilter{windows: pf.windows, chains: pf.chains, deltaWidths: pf.deltaWidths}
+		}
+		for i, p := range patterns {
+			key, eligible := responseNegativePatternKey(p)
+			_, clean := known[key]
+			if eligible && clean {
+				continue
+			}
+			remaining = append(remaining, p)
+			if pf != nil {
+				remainingFilter.gates = append(remainingFilter.gates, pf.gates[i])
+				if i < len(pf.proofs) {
+					remainingFilter.proofs = append(remainingFilter.proofs, pf.proofs[i])
+				} else {
+					remainingFilter.proofs = append(remainingFilter.proofs, nil)
+				}
+				if i < len(pf.prefixes) {
+					remainingFilter.prefixes = append(remainingFilter.prefixes, pf.prefixes[i])
+				} else {
+					remainingFilter.prefixes = append(remainingFilter.prefixes, nil)
+				}
+				if i < len(pf.companionProofs) {
+					remainingFilter.companionProofs = append(remainingFilter.companionProofs, pf.companionProofs[i])
+				} else {
+					remainingFilter.companionProofs = append(remainingFilter.companionProofs, nil)
+				}
+			}
+		}
+	}
+	if len(remaining) == 0 {
+		return nil
+	}
+	view := m.filterViews[content]
+	retained := view != nil && view.ready
+	if !retained {
+		var literals responseLiteralMemo
+		if view != nil {
+			literals = view.literals
+		}
+		view = &responsePreFilterView{literals: literals, outboundMatch: m.outboundMatch}
+	}
+	view.outboundMatch = m.outboundMatch
+	view.outboundErr = m.outboundErr
+	view.positions = positions
+	view.delta = delta
+	view.buffers = m.buffers
+	result := matchPatternsPreFilteredWithMemo(remainingFilter, remaining, content, view)
+	view.outboundErr = nil
+	view.positions = nil
+	view.delta = nil
+	view.buffers = nil
+	if m.outboundError() != nil {
+		return nil
+	}
+	if len(result) != 0 {
+		return result
+	}
+	// Record only an entirely empty raw match result, before any caller can
+	// remove defensive, suppressed or observed findings. A filtered finding
+	// must never become evidence that the underlying regex had no match.
+	if known == nil {
+		if len(m.views) >= responseMemoMaxViews || m.bytes+len(content) > responseMemoMaxBytes || m.entries >= responseMemoMaxEntries {
+			return nil
+		}
+		known = make(map[responseNegativeKey]struct{})
+		m.views[content] = known
+		m.bytes += len(content)
+	}
+	if m.filterViews == nil {
+		m.filterViews = make(map[string]*responsePreFilterView)
+	}
+	if !retained {
+		size := len(view.folded)
+		if m.derivedBytes+size <= responseMemoMaxBytes {
+			m.derivedBytes += size
+		} else {
+			view.folded, view.ready = "", false
+		}
+	}
+	m.filterViews[content] = view
+	for _, p := range remaining {
+		key, eligible := responseNegativePatternKey(p)
+		if !eligible {
+			continue
+		}
+		if _, exists := known[key]; exists {
+			continue
+		}
+		if m.entries >= responseMemoMaxEntries {
+			break
+		}
+		known[key] = struct{}{}
+		m.entries++
+	}
+	return nil
+}

@@ -1,0 +1,209 @@
+# `pipelock explain`
+
+`explain response` and `explain mcp-response` describe the findings in the supplied response. Wording alone is a taint warning. The configured scanner action decides response delivery. `pipelock session explain` and session inspection show live session findings alongside the current taint level. Older hostile state without recorded causes stays hostile and reports that its cause was not recorded. Signed receipts omit finding-kind metadata.
+
+`pipelock explain <url>` runs a URL through the scanner pipeline using the loaded config and explains the verdict so that a block is **remediable**. For a blocked URL it prints the scanner/layer that produced the verdict, the matching pattern (for DLP and blocklist), which part of the URL was inspected, the destination host, the effective config path, and — most importantly — the **exact remediation knob that scanner consults**, plus any broader option and its tradeoff.
+
+```sh
+pipelock explain https://example.com/path
+pipelock explain --config /etc/pipelock/pipelock.yaml "https://example.com/download?id=42"
+pipelock explain --json https://10.0.0.1/internal
+```
+
+The remediation guidance is the point of the command: a hint must name a knob the blocking scanner *actually* consults. Pointing an operator at a knob the scanner ignores (for example, suggesting top-level `suppress:` for a URL-DLP block, which URL DLP never reads) trains them to believe they changed policy when they changed nothing. `explain` is built so every block names the correct, narrowest knob.
+
+## No network access
+
+`explain` does not resolve DNS or fetch anything. It runs the layers that fire **before** DNS resolution: scheme, CRLF injection, path traversal, allowlist, blocklist, the immutable core SSRF literal check, core and URL DLP, path/query/subdomain entropy, and nested query-parameter destinations (allowlist, blocklist, and the literal-IP floor; nested DNS is not resolved). The hostname-based SSRF layer resolves DNS at runtime, so `explain` reports when a verdict would *additionally* depend on resolution rather than reaching out itself. Standard and legacy numeric IP forms such as `8.8` are deterministic literals, so they are not marked `dns_dependent`. IP literals that fall in private/loopback/link-local ranges are still caught here by the immutable core SSRF literal check, which needs no resolution.
+
+## Per-scanner remediation mapping
+
+| Scanner / layer | Why it blocked | Correct (narrowest) knob | Broader option + tradeoff |
+|---|---|---|---|
+| `dlp` (URL DLP) | A configurable DLP pattern matched the URL | `dlp.patterns[].exempt_domains` for that pattern. Built-in provider-key and messaging patterns carry a compiled audience: an entry the audience already covers is ignored with a warning, and one outside it skips the pattern for that host only and warns. A core pattern, such as GitHub tokens, refuses `exempt_domains`. Prefer sending the credential only to its issuer on the documented header — see [Provider-Key DLP Coverage](../security/provider-key-dlp-coverage.md). **The top-level `suppress:` list does NOT apply to URL DLP** — it is body-DLP and response-scanning only. If a long token in the query also trips entropy, you may *additionally* need `fetch_proxy.monitoring.query_entropy_param_exclusions` for an exact endpoint+parameter, or `fetch_proxy.monitoring.query_entropy_exclusions` as the broader host-wide fallback (a separate gate). | `tls_interception.passthrough_domains` exempts the host in one line but blinds Pipelock to all inner TLS (method, path, body, response). Only for can't-scan-by-construction hosts. |
+| `core_dlp` | An immutable critical-credential pattern matched | None — core DLP is a safety floor and cannot be exempted by config. A genuine false positive must be fixed by tightening the pattern in a release. | — |
+| `entropy` (query entropy) | A high-entropy query key/value crossed the threshold | `fetch_proxy.monitoring.query_entropy_param_exclusions` for an exact HTTPS endpoint+parameter when host, path, and param are known; otherwise `fetch_proxy.monitoring.query_entropy_exclusions` is the broader host-wide fallback. **Separate gate from DLP** — exempting a DLP pattern does not lift an entropy block. | Raising `fetch_proxy.monitoring.entropy_threshold` lowers sensitivity for every destination. |
+| `entropy` (path entropy) | A high-entropy path segment crossed the threshold | `fetch_proxy.monitoring.path_entropy_exclusions` with `host` and `path_prefix`; omit `scheme` for HTTPS or add a separate `scheme: http` entry for HTTP. This lifts path entropy only; HTTP paths remain visible on the network. `query_entropy_exclusions` does **not** lift path entropy blocks. | `fetch_proxy.monitoring.subdomain_entropy_exclusions` lifts both path and subdomain entropy across the host. Raising `fetch_proxy.monitoring.entropy_threshold` lowers sensitivity for every destination. |
+| `subdomain_entropy` | A high-entropy, hex, base32 or chunked DNS label was detected | `fetch_proxy.monitoring.subdomain_entropy_exclusions`. | For a high-entropy label score only, raising `fetch_proxy.monitoring.subdomain_entropy_threshold` globally; it does not lift hex, base32 or chunked label refusals. |
+| `blocklist` | The host is on the domain blocklist | Remove or narrow the entry in `fetch_proxy.monitoring.blocklist`. | — |
+| `allowlist` | Strict mode and the host is not allowlisted | Add the host to `api_allowlist`. | Switching `mode` from `strict` to `balanced` permits monitored browsing for all destinations. |
+| `ssrf` / `ssrf_metadata` | The host resolves (at runtime) to a private/metadata IP | `destination_grants` for an exact TCP host and port; broader alternatives are `trusted_domains` (hostname) and `ssrf.ip_allowlist` (IP range). Metadata and other protected addresses cannot be granted. This verdict depends on DNS resolution. | Disabling SSRF (`internal: []`) removes private-range protection for all destinations. |
+| `core_ssrf` | A private/loopback/link-local IP literal | `destination_grants` for an exact TCP address and port, or `ssrf.ip_allowlist` for an address range. Neither exempts metadata, link-local, multicast, or unspecified addresses. The floor cannot be disabled wholesale. | — |
+| `ratelimit` | Per-base-domain request ceiling reached (all subdomains share it) | `fetch_proxy.monitoring.max_requests_per_minute`, retry after the window, or (Pro) `agents.<name>.rate_limit.max_requests_per_minute`; an agent `rate_limit` block replaces both per-minute ceilings. | — |
+| `length` | URL exceeds the max length | `fetch_proxy.monitoring.max_url_length`, or inspect for query-param data stuffing. | — |
+| `databudget` | Per-base-domain data ceiling reached (all subdomains share it) | `fetch_proxy.monitoring.max_data_per_minute` (0 disables it), or (Pro) `agents.<name>.rate_limit.max_data_per_minute`; an agent `rate_limit` block replaces both per-minute ceilings. | — |
+| `crlf_injection` / `path_traversal` | A header-injection or directory-escape sequence | None — never legitimate in a normal URL. Correct the URL at its source. | — |
+| `scheme` | A non-http/https scheme | None — use an `http`/`https` URL. | — |
+
+For a non-core compiled-audience pattern, `explain` also names the audience
+outcome: a block prints `blocked: credential audience mismatch (pattern
+<name>, canonical destination <host>, immutable audience hosts <hosts>)`, and
+an allowed URL that matched such a pattern at its audience prints `allowed:
+credential audience match (pattern <name>, canonical destination <host>)`.
+Core-floor patterns never report a mismatch note here, because the core URL
+floor blocks them before the audience check runs.
+
+## Flags
+
+| Flag | Default | Purpose |
+|---|---|---|
+| `--config`, `-c` | built-in defaults | Config file to load. Without it, the built-in default config is used. |
+| `--json` | `false` | Emit a structured report instead of human-readable text. |
+
+## `pipelock explain event`
+
+`pipelock explain event <id>` looks up a past decision in a Pipelock JSONL audit
+log and explains the operator-facing reason. It matches `request_id` first,
+then `event_id` and `id`, and it uses the configured DLP rules when redacting
+untrusted log content before printing it.
+
+The report only describes the recorded outcome. A response finding logged with `warn` is reported as warned, and a rewritten response is reported as modified. An operator-approved response is reported as allowed with a note that the scan found a match.
+
+When the record says a response was only partly scanned or shielded, the report says `partial` instead of `allowed` and includes recorded byte coverage when it is available. An explicit block remains blocked even when coverage was partial. A partial result doesn't prove the full response was scanned. Records without a terminal outcome remain unknown.
+
+```bash
+pipelock explain event req-abc-123 \
+  --config /etc/pipelock/pipelock.yaml \
+  --log /var/log/pipelock/audit.jsonl
+
+pipelock explain event req-abc-123 \
+  --config /etc/pipelock/pipelock.yaml \
+  --log /var/log/pipelock/audit.jsonl \
+  --json
+```
+
+When `--log` is omitted, the command uses `logging.file` from the config when
+that config writes JSONL audit events to a file. The command is read-only: it
+does not contact the proxy and does not mutate the log. The text and JSON reports count all malformed lines skipped throughout the log. An unreadable line could belong to the requested event.
+
+### Requests with several events
+
+One request often writes several audit events under the same `request_id`, such as an anomaly, a block, and a transport record. The command reads every line with that id and does not stop at the first.
+
+- **Reported event.** The report describes the first blocking event in log order. A line is blocking when its event is `blocked`, its `action`, `verdict`, or `decision` (written by `taint_decision` lines) is `block`, or it is a `kill_switch_deny`, `airlock_deny`, `ws_blocked`, or `sni_mismatch` line with no other verdict. An explicit allow, warn, strip, or partial verdict is not treated as a block. When no event recorded a block, the report describes the first event in log order. If any outcomes are unknown, a note gives their count. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
+- **More than one block.** The first block is reported, and the report says how many events were blocked (`multiple_blocks`, `correlated_blocked`). Each listed block shows its own reason and remediation, since blocks can differ. The reason comes from the line's `reason` or `pattern` field. The remediation comes from its `remediation_hint`, or from the scanner's guidance when the line names a scanner. Other fields, such as the `deny_message` of a `kill_switch_deny` line, are not read, so a listed block can have no reason or remediation. Blocks past the listing cap are included in that count and in a note; their remediation is not shown.
+- **Related events.** When more than one event matches, the text report adds a "Related events" section listing each event's sequence, outcome, event type, scanner, and reason. The reported event is marked with `*`.
+- **Listing bound.** The first 50 matching events are listed in log order. After that, only blocking events are added, until the list holds 200 blocking events. The first block is always listed. A note gives the number of later blocks left off. `correlated_total` and `correlated_blocked` still count every match. `correlated_truncated` is set when the list omits any matching event.
+
+A request with a single matching event has no correlation fields. In `--json`, these fields are added only when more than one event matches. `correlated_blocked` is left out when the count is zero, and `correlated_truncated` and `multiple_blocks` are left out when false:
+
+| Field | Meaning |
+|---|---|
+| `correlated_events` | One entry per listed event: `sequence`, `time`, `event`, `outcome` (`unknown` when none was recorded), `scanner`, `reason`, `remediation_hint` (blocked events only), and `primary` on the reported event. |
+| `correlated_total` | Number of events with this `request_id`. |
+| `correlated_blocked` | Number of those events that were blocked. |
+| `correlated_truncated` | `true` when `correlated_events` omits some matching events. |
+| `multiple_blocks` | `true` when more than one matching event was blocked. |
+
+Lookups by `event_id`, `id`, `action_id`, or `defer_id` are unchanged and report a single event. A `request_id` match takes precedence over those fields.
+
+## `pipelock explain mcp-response`
+
+`pipelock explain mcp-response` reads a JSON-RPC response from standard input and runs the configured response checks without contacting the upstream server. Supply the matching request's A2A method and URL to evaluate A2A response policy, including Agent Card signatures:
+
+```bash
+pipelock explain mcp-response \
+  --config /etc/pipelock/pipelock.yaml \
+  --a2a-method GetExtendedAgentCard \
+  --a2a-origin https://agent.vendor.example/.well-known/agent-card.json \
+  --json < response.json
+```
+
+DLP findings can include a note with the scanner's view labels. For example, `whitespace` means the scanner found a match in the whitespace-joined view. The report lists pattern names and view labels without showing the matched bytes.
+
+Both A2A flags must be supplied together. Without them, the report covers generic MCP response scanning and explicitly says A2A policy was not evaluated. A one-shot explanation has no previous Agent Card baseline and cannot evaluate stateful card drift.
+
+## `pipelock explain response`
+
+`pipelock explain response` reads a saved HTTP response body from standard input and runs the raw-body response scanner that the forward proxy, TLS interception, the reverse proxy and non-HTML fetch use. It names every matching pattern, the scanner view it matched in, the byte position and length inside that view, a SHA-256 of the body and a SHA-256 of the retained match text. It never fetches a URL and never prints the matched text, because a blocked response can carry attacker instructions or credentials.
+
+```bash
+pipelock explain response --config /etc/pipelock/pipelock.yaml < saved-response.bin
+pipelock explain response --config /etc/pipelock/pipelock.yaml --json < saved-response.bin
+```
+
+Position, length and match SHA-256 index the named scanner view, not the raw stdin bytes, so slice that view rather than the saved file when you compare fingerprints. The report states the action the loaded config applies: under `response_scanning.action: warn` a match is reported as allowed with a note that runtime forwards the response and logs the finding. When `response_scanning.enabled` is `false`, a match on a core response pattern is reported as blocked whatever the action says, because runtime blocks it.
+
+Text output includes `Wording assessment: <status> (basic)`; JSON includes `assessment.checker` and `assessment.status`. Status is `off`, `not_assessed`, `benign`, `partial`, `finding` or `incomplete`. `partial` means only the built-in core patterns ran because response scanning is disabled. An allowed response can have wording detection off or a warning finding. A body without an inspectable wording view is not assessed. A scan failure reports incomplete and exits 2. These statuses describe the existing extracted wording views, not image pixels or a live stream.
+
+| Assessment status | Meaning |
+|---|---|
+| `off` | Wording detection is disabled. |
+| `not_assessed` | No wording view was evaluated, including empty input. |
+| `benign` | The configured wording checker completed without findings. |
+| `partial` | Only the built-in core patterns ran; this does not qualify for recovery. |
+| `finding` | Enforcing, warned, observed or suppressed wording findings were recorded. |
+| `incomplete` | Inspection failed. |
+
+Only an explicit `benign` assessment can qualify for adaptive clean-request recovery. Missing or unknown statuses never qualify. Delivery permission is separate from assessment.
+
+
+This isn't a replay of a fetch HTML block. Fetch scans HTML after hidden-content extraction and readability and applies destination-scoped suppressions using the final response URL, so a saved HTML document can disagree with a live fetch verdict. Reconstruct the extracted text when diagnosing a fetch HTML block.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The loaded config lets the response through (no match, or only matches the configured action forwards). |
+| 2 | The config failed to load, or reading or scanning the input failed. |
+| 3 | A match the loaded config does not simply forward. Under `response_scanning.action: block` runtime blocks the response. Under `strip` the report still says blocked, but runtime replaces the matched text and delivers the rest of the response, unless the rewrite fails or the response is a partial (206) one, in which case runtime blocks it. |
+
+## URL explanation exit codes
+
+These exit codes apply to `pipelock explain <url>`. `pipelock explain event`
+uses normal command success/failure semantics for log lookup and rendering.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The URL is allowed under the loaded config. |
+| 2 | Config load failed, or the URL was empty/unparseable. |
+| 3 | The URL is blocked. The report names the scanner and the remediation. |
+
+The non-zero exit on a block lets scripts branch on the verdict without parsing output.
+
+## An allowed verdict says what it did not check
+
+`explain` runs the pre-resolution layers with no network access and no session
+history, so it cannot evaluate anything that depends on state it does not hold.
+A bare `ALLOWED` would read as "this URL is fine" when it means "the layers I
+could run found nothing."
+
+Every enabled control the verdict did not evaluate is therefore named in the
+report, together with the fact that it can still block the request at runtime:
+
+```text
+Verdict: ALLOWED
+note: this config's SSRF layer resolves DNS at runtime; explain did not
+      resolve, so a private/metadata IP or DNS failure could still block this URL
+      when proxied
+note: this verdict covers URL-layer checks only; explain does not fetch the URL,
+      so response scanning and request body scanning did not run and can still
+      block this request at runtime
+```
+
+Notes are emitted for each of these when the relevant control is enabled:
+
+| Not evaluated | Why explain cannot reach it |
+|---|---|
+| The hostname SSRF layer | It resolves DNS at runtime; `explain` does not resolve. |
+| Response scanning | Needs the response, which `explain` never requests. |
+| Request body scanning | Needs the request body. |
+| Cross-request detection | Accumulates across a session; `explain` holds no session history. |
+| Adaptive enforcement | Escalates from accumulated state, for the same reason. |
+| Kill switch | With `kill_switch.enabled` set, every request is refused at runtime except exempt endpoints and allowlisted IPs, whatever the verdict above says. |
+| Environment-variable leak matching (`--command`, `--tool`, `--file`) | `explain` runs in its own process and does not read the runtime's environment, so with `dlp.scan_env` enabled, input containing one of the runtime's environment values can still be blocked as an Environment Variable Leak. |
+
+The notes follow the loaded config rather than printing unconditionally. With
+`response_scanning.enabled: false` the response-scanning note does not appear,
+because no enabled control is being skipped. A note that printed either way would
+be a disclaimer rather than a disclosure.
+
+## JSON report fields
+
+`--json` emits a stable report shape: `url`, `config_file`, `mode`, `version`, `allowed`, `scanner`, `layer`, `target_view` (`url_query` / `host` / `path` / `scheme` / `url`), `host`, `pattern_name` (for DLP/blocklist), `reason`, `score`, `dns_dependent`, `notes`, `warn_matches`, and a `remediation` object with `knob`, `broader`, and `immutable`.
+
+For URL DLP, `match_view` is the scanner's view label when a match span is available. For example, `dlp_normalized:query_subsequence` means the match came from joining selected query values. The field also appears on new URL DLP audit blocks and in `pipelock explain event` when present in the audit record. It carries neither the matched text nor its offsets.
+
+## See also
+
+- [`pipelock doctor`](doctor.md) — audits whether configured protections are actually enforceable.
+- [`pipelock check`](../../README.md) — validate a config and scan a single URL for an allow/block verdict.
+- [False-positive tuning](../false-positive-tuning.md) — the knob-selection guide this command's remediation mapping is built from.

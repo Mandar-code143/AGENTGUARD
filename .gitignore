@@ -1,0 +1,86 @@
+# Binaries
+/pipelock
+/pipelock-static
+/bench-egress
+/bench-mcpstdio
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go coverage tool
+*.out
+coverage.html
+
+# Go workspace
+go.work
+go.work.sum
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Audit logs (don't commit real logs)
+*.log
+pipelock-audit.log
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# AGENTGUARD local database & frontend deps
+/agentguard
+*.db
+*.db-wal
+*.db-shm
+web/node_modules/
+
+# Pen test suite (not yet committed — refining)
+/tests/
+/tests
+
+# Claude Code
+.claude/
+.claude
+
+
+# Temp build dir for generate.sh
+.gen-shadow-*
+/.bench-egress-build.*/
+/pipelock-playground-demo
+/pipelock-playground-broker
+/pipelock-playground-live
+/pipelock-playground-llm-agent
+/pipelock-playground-toyagent
+/pipelock-playground-webtool
+/ui/kits/*.zip
+
+# Generated WASM browser-verifier build artifacts
+deploy/wasm-verify/out/*.wasm
+deploy/wasm-verify/out/wasm_exec.js
+deploy/wasm-verify/*.tar.gz
+scripts/__pycache__/
+__pycache__/
+
+# Scratch directories conductor tests create under their package directory,
+# because the config validator rejects fleet paths under world-writable /tmp.
+# Ignored so tests running in parallel do not show up as source changes.
+.bootstrap-test-*/
+.bootstrap-apply-test-*/
+.bootstrap-cli-*/
+.publish-bootstrap-test-*/
+.runtime-conductor-*/

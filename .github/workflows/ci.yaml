@@ -1,0 +1,2518 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags-ignore: ['v*']
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+    branches: [main]
+
+# A new run cancels an in-progress run on the same ref, main included. Each
+# main push carries the full race suite (about an hour), so main runs queued
+# behind one another; GitHub already cancelled superseded runs that were still
+# pending, and the newest main commit runs the complete suite over all earlier
+# changes. A release candidate whose main run was superseded needs that run
+# rerun before its CI proof. Rerunning an older commit can cancel a newer run
+# on the same ref, so exact-candidate proof needs a quiet main branch.
+# ci-timing-trend.yaml skips cancelled runs.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Pipelock scans the PR diff before anything else runs. If the scan
+  # finds credential leaks, injection patterns, or security misconfigs,
+  # all downstream jobs are skipped — no compromised code executes.
+  #
+  # The scanner is BUILT FROM THE DEFAULT BRANCH rather than downloaded as a
+  # release. A released binary is frozen at the last tag, so a scanner fix on
+  # main did not reach this gate until the next release shipped. That was not
+  # theoretical: the whole-file-deletion hunk fix in #1145 sat on main while the
+  # released binary rejected every deletion-bearing pull request with
+  # "unverifiable input: content outside unified diff hunks" and surfaced it as
+  # "Secrets detected in PR diff" with no secret present.
+  #
+  # Building from origin/main rather than from the pull request head also means
+  # a pull request or merge group cannot supply its own scanner.
+  security-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+          cache: false
+
+      - name: Build scanner from origin/main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --quiet origin main
+          main_sha=$(git rev-parse FETCH_HEAD)
+          echo "building scanner from origin/main ${main_sha}"
+          build_tree="${RUNNER_TEMP}/trusted-main"
+          git worktree add --detach "${build_tree}" "${main_sha}"
+          (
+            cd "${build_tree}"
+            bash scripts/ci-retry.sh go mod download
+            go build -o "${RUNNER_TEMP}/pipelock" ./cmd/pipelock
+          )
+          "${RUNNER_TEMP}/pipelock" --version
+
+      - name: Verify diff generation
+        # Run the generator's tests from the TRUSTED worktree, not the pull
+        # request checkout. A pull request that supplied its own copy of these
+        # scripts could emit an empty diff and pass a scan that read nothing.
+        run: bash "${RUNNER_TEMP}/trusted-main/scripts/test-generate-trusted-diff.sh" "${RUNNER_TEMP}/pipelock"
+
+      - name: Scan the diff
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          zero_sha=0000000000000000000000000000000000000000
+          if [[ -z "${BASE_SHA}" || -z "${HEAD_SHA}" || "${BASE_SHA}" == "${zero_sha}" || "${HEAD_SHA}" == "${zero_sha}" ]]; then
+            echo "refusing to scan an empty or all-zero diff endpoint" >&2
+            exit 1
+          fi
+          git rev-parse --verify --quiet "${BASE_SHA}^{commit}" >/dev/null || {
+            echo "refusing to scan: base is not an available commit: ${BASE_SHA}" >&2
+            exit 1
+          }
+          git rev-parse --verify --quiet "${HEAD_SHA}^{commit}" >/dev/null || {
+            echo "refusing to scan: head is not an available commit: ${HEAD_SHA}" >&2
+            exit 1
+          }
+          merge_base=$(git merge-base "${BASE_SHA}" "${HEAD_SHA}")
+          diff_file="${RUNNER_TEMP}/pr.diff"
+          # Added-line scope for normal text, full new-side blob only where
+          # attributes or Git's binary heuristic hide the patch.
+          bash "${RUNNER_TEMP}/trusted-main/scripts/generate-trusted-diff.sh" \
+            "${merge_base}" "${HEAD_SHA}" "${diff_file}"
+
+          "${RUNNER_TEMP}/pipelock" git scan-diff \
+            --exclude internal/scanner/scanner_test.go \
+            --exclude internal/scanner/scan_env_test.go \
+            --exclude internal/scanner/text_dlp_test.go \
+            --exclude internal/scanner/validate_test.go \
+            --exclude internal/proxy/intercept_test.go \
+            --exclude internal/proxy/session_api.go \
+            --exclude internal/cli/support/bundle_test.go \
+            --exclude 'enterprise/licenseservice/*_test.go' \
+            --exclude test/secureiqlab/ \
+            --exclude README.md \
+            --exclude assets/demo.cast \
+            --exclude docs/attacks-blocked.md \
+            --exclude docs/bypass-resistance.md \
+            --exclude docs/configuration.md \
+            --exclude docs/scan-api.md \
+            --exclude docs/guides/deployment-recipes.md \
+            --exclude docs/guides/tls-interception.md \
+            --exclude docs/guides/zed.md \
+            --exclude examples/demo-readme.sh \
+            --exclude sdk/conformance/testdata/aarp-corpus/ \
+            < "${diff_file}"
+
+  test-evidence-report:
+    needs: [security-scan, changed-files]
+    # Like the other jobs that run pull request code, only after the security
+    # scan succeeds. Runs unless detection positively found no test inputs: a
+    # failed or missing detection result runs the report rather than skipping it.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && github.event_name == 'pull_request' && needs.changed-files.outputs.test_evidence != 'false' }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    # Above the sum of the step timeouts, so the fallback and upload still run.
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: oss
+            tags: ''
+          - variant: enterprise
+            tags: enterprise
+    env:
+      # Base and head must use setup-go's toolchain, without auto-upgrades.
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+          cache: false
+      - name: Download dependencies
+        timeout-minutes: 5
+        run: bash scripts/ci-retry.sh go mod download
+      - name: Produce test evidence
+        id: report
+        timeout-minutes: 23
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TAGS: ${{ matrix.tags }}
+        run: |
+          set -uo pipefail
+          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA") || exit 1
+          # A failing report still writes its summary; publish it before exiting.
+          rc=0
+          python3 scripts/ci_test_evidence.py --base "$base" --head "$HEAD_SHA" --tags "$TAGS" \
+            --out test-evidence.json --summary test-evidence.md || rc=$?
+          if [ -f test-evidence.md ]; then cat test-evidence.md >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$rc"
+      - name: Ensure incomplete report exists
+        if: ${{ always() }}
+        timeout-minutes: 1
+        env:
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
+          TAGS: ${{ matrix.tags }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Keep a parsable report when the step succeeded, or when the script
+          # already recorded itself as incomplete (it names the failed stage).
+          # Anything else becomes an incomplete record; nothing reads as clean.
+          if ! python3 -c 'import json, os, sys; d = json.load(open("test-evidence.json")); sys.exit(0 if isinstance(d, dict) and d.get("schema") == "test-evidence-report/v1" and (os.environ["REPORT_OUTCOME"] == "success" or d.get("incomplete") is True) else 1)'; then
+            python3 scripts/ci_test_evidence.py --base "$BASE_SHA" --head "$HEAD_SHA" --tags "${TAGS:-}" --out test-evidence.json --write-incomplete --stage workflow
+            echo "Test evidence report (${MATRIX_VARIANT:-unknown} build) is incomplete: the report step did not produce a usable report." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
+      - name: Upload test evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-evidence-report-${{ matrix.variant }}
+          path: test-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Merge groups use the same test selection as pull requests on the combined
+  # commit. The classifier compares the queue base/head, including Go toolchain changes.
+  # The full Go 1.26 race lane remains main-push-only; cache writes stay main-push-only.
+  #
+  # The Go 1.27 race lane is skipped by default (see the producer jobs
+  # below), but a change to the Go toolchain -- module files, Go pins, setup-go
+  # steps, GOTOOLCHAIN, or the guard that checks them -- must still prove both
+  # versions before merge. The whole reason the 1.27 lane is skipped elsewhere
+  # is that it never catches anything OTHER than a real toolchain change, so
+  # scripts/ci_go_toolchain.py decides exactly that and nothing wider: shard
+  # plans, weights, retry wrappers and coverage settings are checked by the
+  # script unit tests in lint-policy and by the race lane on main. Uses a
+  # job-level output (not a workflow-level `paths:` trigger filter) because a
+  # `paths:`-filtered workflow run is entirely skipped rather than reporting a
+  # check, and a skipped workflow leaves a required check permanently pending
+  # instead of green.
+  changed-files:
+    needs: [security-scan]
+    if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Reading the pull request and its CI runs' artifacts is how a merge group
+    # proves its tree was already tested; nothing here writes.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      test_evidence: ${{ steps.evidence_paths.outputs.changed }}
+      go_toolchain: ${{ steps.check.outputs.go_toolchain }}
+      docs_only: ${{ steps.docs.outputs.docs_only }}
+      queue_tree_tested: ${{ steps.reuse.outputs.queue_tree_tested || 'false' }}
+      tested_tree: ${{ steps.tree.outputs.tested_tree }}
+      benchmark_smoke: ${{ steps.check.outputs.benchmark_smoke }}
+      benchmark_alloc: ${{ steps.check.outputs.benchmark_alloc }}
+      benchmark_throughput: ${{ steps.check.outputs.benchmark_throughput }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect changed test inputs
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        id: evidence_paths
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          git diff --name-only --no-renames -z "$base" "$HEAD_SHA" > "$RUNNER_TEMP/test-inputs"
+          changed=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *_test.go|testdata|*/testdata|testdata/*|*/testdata/*) changed=true ;;
+            esac
+          done < "$RUNNER_TEMP/test-inputs"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      # The toolchain detector compares parsed setup-go steps, so PyYAML is a
+      # real dependency here, installed hash-pinned as in lint-policy.
+      - name: Install pinned script dependencies
+        run: pip install --require-hashes -r .github/requirements-scripts-test.txt
+
+      - name: Detect Go toolchain changes
+        id: check
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          toolchain="$(python3 "${GITHUB_WORKSPACE:-$PWD}/scripts/ci_go_toolchain.py" "${BASE_SHA}" "${HEAD_SHA}")"
+          if [ "$toolchain" = true ]; then
+            echo "Change touches the Go toolchain; the Go 1.27 race matrices run"
+            echo "go_toolchain=true" >> "$GITHUB_OUTPUT"
+          else
+            test "$toolchain" = false
+            echo "Change does not touch the Go toolchain"
+            echo "go_toolchain=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Benchmark compilation is substantial, so limit PR smoke to Go and
+          # benchmark inputs. Main pushes always exercise the complete graph.
+          benchmark_changes="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- \
+            '*.go' go.mod go.sum Makefile .github/workflows/ci.yaml \
+            scripts/bench_run.py scripts/e2e/browser_repro/ \
+            ':(glob)**/testdata/**' configs/)"
+          if [ -n "$benchmark_changes" ]; then
+            echo "benchmark_smoke=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "benchmark_smoke=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Module files affect all three benchmarked dependency graphs; the
+          # workflow and runner paths exercise changes to this report itself.
+          allocation_changes="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- \
+            internal/scanner/ internal/proxy/ internal/mcp/ go.mod go.sum \
+            .github/workflows/ci.yaml scripts/bench_run.py scripts/test_bench_compare.py scripts/test_bench_regression.py)"
+          if [ -n "$allocation_changes" ]; then
+            echo "benchmark_alloc=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "benchmark_alloc=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Large-body text DLP throughput is a verdict-neutral property that
+          # a change can regress without failing a test. The scanner imports
+          # config, extraction, JSON-number and other internal packages, so
+          # any internal change, a module change, or a change to this job or
+          # its scripts runs the comparison.
+          throughput_changes="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- \
+            internal/ go.mod go.sum .github/workflows/ci.yaml \
+            scripts/bench_throughput_gate.py scripts/bench_run.py)"
+          if [ -n "$throughput_changes" ]; then
+            echo "benchmark_throughput=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "benchmark_throughput=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A pull request that changes only prose skips the Go build, test, lint
+      # and platform jobs; docs-check and the config-example job, which read
+      # docs/*.md, still run, and main runs everything after merge. A Markdown
+      # file is not prose when Go can reach it: a test or embed that names it
+      # by path, or a Go package at or above it, since //go:embed globs and
+      # directories reach every file below their package without naming it.
+      # Anything this classifier cannot prove is prose runs the full suite.
+      - name: Detect documentation-only changes
+        id: docs
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          # Every git read lands in a file first, so a failed command fails
+          # this step (and the required gates that need it) instead of
+          # feeding a short list to the loop below. No rename detection: a
+          # Go file renamed to Markdown must be seen as a removed Go file.
+          work="$(mktemp -d)"
+          git diff -z --no-renames --name-only "${BASE_SHA}...${HEAD_SHA}" > "$work/changed"
+          # NUL-delimited, like the diff: without -z git quotes non-ASCII names
+          # and a quoted "...\303\251.go" no longer ends in .go.
+          git ls-tree -rz --name-only "$HEAD_SHA" > "$work/tree"
+          declare -A go_dirs=()
+          root_go=false
+          while IFS= read -r -d '' tracked; do
+            case "$tracked" in
+              */*.go) go_dirs["${tracked%/*}"]=1 ;;
+              *.go) root_go=true ;;
+            esac
+          done < "$work/tree"
+          docs_only=true
+          count=0
+          while IFS= read -r -d '' path; do
+            count=$((count + 1))
+            reason=""
+            case "$path" in
+              testdata/*|*/testdata/*|.github/*|sdk/*) reason="fixture or tooling path" ;;
+              *.md) ;;
+              *) reason="not Markdown" ;;
+            esac
+            if [ -z "$reason" ]; then
+              dir="$path"
+              while [[ "$dir" == */* ]]; do
+                dir="${dir%/*}"
+                if [ -n "${go_dirs[$dir]:-}" ]; then
+                  reason="inside Go package $dir"
+                  break
+                fi
+              done
+            fi
+            if [ -z "$reason" ] && [ "$root_go" = true ]; then
+              reason="the repository root is a Go package"
+            fi
+            if [ -z "$reason" ]; then
+              # git grep exits 1 for no match; anything else is a failure,
+              # which must not read as "no Go code names this file".
+              status=0
+              git grep -q -F -e "$path" -e "${path##*/}" "$HEAD_SHA" -- '*.go' || status=$?
+              case "$status" in
+                0) reason="named by Go code" ;;
+                1) ;;
+                *) reason="git grep failed with status $status" ;;
+              esac
+            fi
+            if [ -n "$reason" ]; then
+              echo "full CI: $path ($reason)"
+              docs_only=false
+              break
+            fi
+          done < "$work/changed"
+          if [ "$count" -eq 0 ]; then
+            echo "full CI: empty diff"
+            docs_only=false
+          fi
+          echo "docs_only=$docs_only"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
+      # Every job in this run checks out github.sha, the pull request's merge
+      # commit, so its tree is exactly what this run tests. build uploads it
+      # once its required gate passes; a merge group reads it below.
+      - name: Record the tree this pull request run tests
+        id: tree
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          tree="$(git rev-parse --verify "${GITHUB_SHA}^{tree}")"
+          echo "tested_tree=$tree" >> "$GITHUB_OUTPUT"
+
+      # The merge queue builds one candidate at a time. When main has not moved
+      # since the pull request's last green run, the candidate is the identical
+      # tree that run proved, and repeating the suite buys nothing. The checker
+      # answers true only for a verified exact-tree match; any error, mismatch,
+      # or missing evidence answers false and the full suite runs. It runs
+      # main's copy, like the trusted scanner above, so the checker deciding
+      # this run is one main already accepted.
+      - name: Reuse a green pull request result for this exact tree
+        id: reuse
+        if: ${{ github.event_name == 'merge_group' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          checker="$(mktemp)"
+          if ! git show "${BASE_SHA}:scripts/ci_queue_reuse.py" > "$checker" 2>/dev/null; then
+            echo "main has no queue reuse checker yet; running the full suite"
+            echo "queue_tree_tested=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Share the checker's existing 60-second command budget across the
+          # whole lookup, so several slow API calls cannot exhaust this job's
+          # five-minute deadline before it falls back to the full suite.
+          decision="$(timeout --signal=KILL 60s python3 "$checker" --repo "$REPO" --queue-ref "$QUEUE_REF" --queue-sha "$QUEUE_SHA" --base-sha "$BASE_SHA")" || decision="queue_tree_tested=false"
+          case "$decision" in
+            queue_tree_tested=true|queue_tree_tested=false) ;;
+            *) decision="queue_tree_tested=false" ;;
+          esac
+          echo "$decision"
+          echo "$decision" >> "$GITHUB_OUTPUT"
+
+  # Race lane. The race detector multiplies test time by five to eleven, so the
+  # full race suite costs about six runner-hours per run. Pull requests get the
+  # fast no-race suite below instead; this lane runs on every push to main.
+  # GitHub keeps at most one pending main run per ref, so a burst of merges is
+  # proven by one race run against the newest commit.
+  # max-parallel leaves most of the account's concurrent-job limit to pull
+  # requests, which are waiting on their results; main is not.
+  test-oss-go126:
+    needs: [security-scan]
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    name: race-oss (1.26, ${{ matrix.shard }})
+    # Two 31-minute whole-command attempts (62m), 15 minutes to classify a
+    # failure, and 6 minutes for setup, kill grace, and upload. The classifier
+    # runs only after a failure, and the step still has to reach its own exit:
+    # a job timeout cancels the shard before that exit and skips the timing upload.
+    timeout-minutes: 83
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Verify dependencies
+        run: bash scripts/ci-retry.sh go mod verify
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Run tests (OSS race)
+        env:
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
+          TEST_LABEL: OSS race Go 1.26 ${{ matrix.shard }}
+          TEST_SHARD: ${{ matrix.shard }}
+          # Advisory test-step budget: warns when a shard drifts so its weights
+          # get refreshed. Never fails.
+          SHARD_BUDGET_SECONDS: '600'
+          # Hard ceiling for one top-level test. The planner places whole
+          # top-level tests, so one test this slow overloads its shard; the
+          # summarizer fails the shard and names the test to split.
+          TEST_CEILING_SECONDS: '300'
+        run: |
+          set -o pipefail
+          set +e
+          packages="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD")" || exit $?
+          # proxy-N and scanner-N run disjoint halves of one package tree's tests.
+          test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          package_parallelism=2
+          if [[ "$TEST_SHARD" == proxy-* ]]; then
+            # The proxy shard has two race-instrumented packages. Running them
+            # sequentially lowers peak memory without serializing t.Parallel
+            # tests inside either package.
+            package_parallelism=1
+          fi
+          # Public runners are 4 vCPU, and -race multiplies scheduler pressure.
+          # Keep package and intra-package test fan-out below CPU count so
+          # deadline/timer tests are not starved by the shard matrix.
+          # go test's own -timeout must fire well inside the whole-command
+          # attempt deadline: only go test's timeout panic names the test that
+          # hung. With a 20m timeout and a 21m attempt, compile time let the
+          # attempt deadline win and the shard died without naming anything.
+          # The package timeout is a hang detector, not a performance gate.
+          # Hosted runner speed varies: unchanged scanner and mcp shards averaged
+          # 450s to 765s across main runs on Nov 7, and the tests running when
+          # the 15m timeout fired had been going for seconds. The tradeoff: a
+          # package can now grow past 15 minutes and still pass, including a
+          # product slowdown. Growth is flagged, not blocked, by the 600s warning
+          # and the weekly drift job; changed tests are still budget-checked on
+          # pull requests, and scan speed is measured by the benchmark gate.
+          bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
+            go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
+            | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-oss.json
+          test_status=$?
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-oss.json
+          summary_status=$?
+          if [ "$test_status" -ne 0 ]; then
+            # Diagnostic only: rerun the failed tests and label each flaky or
+            # deterministic. The shard keeps its failing status either way.
+            timeout --kill-after=10s 900 python3 scripts/ci_flake_report.py --label "$TEST_LABEL" < /tmp/go-test-oss.json \
+              || echo "::warning title=Failure classification incomplete::the rerun of failed tests did not finish"
+          fi
+          if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
+            echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
+          fi
+          if [ "$summary_status" -ne 0 ]; then
+            exit "$summary_status"
+          fi
+          exit "$test_status"
+
+      - name: Upload test timing
+        # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
+        # the shard weights from real runner timings.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-oss-go126-${{ matrix.shard }}
+          path: /tmp/go-test-oss.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload receipt-load failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-load-test-oss-go126-${{ matrix.shard }}
+          path: ${{ runner.temp }}/receipt-load-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Fast suite: every test package, no race detector, under both build variants.
+  # This is what pull requests wait on. Without -race the same tests run five to
+  # eleven times faster (the scanner tree: about 40s against 7m50s), so whole
+  # package trees fit one shard and a pull request needs a handful of runners
+  # instead of forty. The race lane above proves the same tests under
+  # -race after merge. Coverage comes from this lane: set-mode counters cost
+  # little without -race, and every pull request and main push reports it.
+  #
+  # No retry wrapper here. A timeout is either a hang or a slow test, and both
+  # should fail fast with the test named: go test's own timeout panic lists the
+  # running tests, and the job limit leaves room for it to fire first.
+  #
+  # Go's test cache. Each shard restores the build and test-result cache main
+  # saved, and go test runs without -count=1, so a package whose code and the
+  # files its tests read are unchanged reports the cached pass instead of
+  # running again (coverage profiles are replayed from the cache too). A rest
+  # shard measured 302s cold and 46s with every result cached. Go's cache is
+  # content-addressed, so a stale entry is never used for changed input; the
+  # race lane on main still runs everything with -count=1. Only main saves,
+  # after every successful push and after pruning what that run did not use,
+  # so a pull request restores the entry built from the newest main commit,
+  # which its merge base usually is; an entry saved once a day missed every
+  # package downstream of anything merged since. GitHub keeps a repository's
+  # caches under its size limit by evicting the least recently used entries,
+  # so superseded saves age out first. A pull request can read main's entries
+  # but cannot write any main reads.
+  test-unit-go126:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    name: test-${{ matrix.variant }} (1.26, ${{ matrix.shard }})
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ['oss', 'enterprise']
+        # Must equal scripts/ci_test_packages.py --list-unit-shards (UNIT_SPLITS).
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'scanner-0', 'scanner-1', 'mcp-0', 'mcp-1', 'mcpsub', 'runtime', 'rest-0', 'rest-1', 'rest-2']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+          # setup-go's one shared cache holds whichever job saved it first;
+          # this job keeps its own per-shard cache below instead.
+          cache: false
+
+      - name: Go cache key
+        id: go-cache-key
+        run: |
+          set -euo pipefail
+          {
+            echo "go=$(go env GOVERSION)"
+            echo "dir=$(go env GOCACHE)"
+          } >> "$GITHUB_OUTPUT"
+          # Anything older than this marker after the tests ran was restored
+          # and never used; the save step prunes it.
+          touch "$RUNNER_TEMP/go-cache-start"
+
+      # v2 entries hold test results recorded with stable input timestamps
+      # (scripts/ci_stable_mtimes.py). The exact key names this commit, so
+      # it matches only a rerun on main; everything else takes the newest
+      # entry by prefix, falling back across a go.sum change.
+      - name: Restore Go build and test-result cache
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache-key.outputs.dir }}
+          key: go-test-v2-${{ matrix.variant }}-${{ matrix.shard }}-${{ steps.go-cache-key.outputs.go }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-test-v2-${{ matrix.variant }}-${{ matrix.shard }}-${{ steps.go-cache-key.outputs.go }}-${{ hashFiles('go.sum') }}-
+            go-test-v2-${{ matrix.variant }}-${{ matrix.shard }}-${{ steps.go-cache-key.outputs.go }}-
+
+      - name: Verify dependencies
+        run: bash scripts/ci-retry.sh go mod verify
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Stabilize tracked input timestamps
+        run: python3 scripts/ci_stable_mtimes.py
+
+      - name: Run tests (no race)
+        env:
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
+          TEST_LABEL: ${{ matrix.variant }} Go 1.26 ${{ matrix.shard }}
+          TEST_SHARD: ${{ matrix.shard }}
+          VARIANT: ${{ matrix.variant }}
+          # One top-level test slower than this, without -race, is a test to
+          # split or speed up; the summarizer fails the shard and names it.
+          # 120s tripped on receipt-load's four real-proxy integrity runs
+          # (147s beside the receipt packages on a 4-core runner), a normal
+          # run under contention rather than a runaway test, so the ceiling
+          # leaves room for that and still sits far inside the 8m timeout.
+          TEST_CEILING_SECONDS: '240'
+        run: |
+          set -o pipefail
+          # GitHub runs this under bash -e; the summary below must still run
+          # after a failing go test, because it is what names the failure.
+          set +e
+          tags=()
+          if [ "$VARIANT" = enterprise ]; then
+            tags=(-tags enterprise)
+          fi
+          # The planner's no-race plan: whole heavy trees or UNIT_SPLITS
+          # sub-shards of them, complete and disjoint by construction, and the
+          # race lane's rest packing.
+          planner_tags=()
+          if [ "$VARIANT" = enterprise ]; then
+            planner_tags=(--tags enterprise)
+          fi
+          # Packages whose tests run the go tool in a subprocess depend on
+          # source Go's result cache cannot see, so they always run fresh;
+          # every other package may report main's cached result.
+          fresh_packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --unit-shard "$TEST_SHARD" --fresh only)" || exit $?
+          cached_packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --unit-shard "$TEST_SHARD" --fresh exclude)" || exit $?
+          test_selector="$(python3 scripts/ci_test_packages.py --unit-shard "$TEST_SHARD" --selector)" || exit $?
+          test_status=0
+          : > /tmp/go-test.json
+          profiles=()
+          # Profiles go outside the checkout: go test creates them when it
+          # starts, and a new entry in the checkout root changes the root's
+          # mtime, which every test that stats the root hashes.
+          fresh_profile="$RUNNER_TEMP/coverage-fresh.out"
+          cached_profile="$RUNNER_TEMP/coverage-cached.out"
+          if [ -n "$fresh_packages" ]; then
+            # shellcheck disable=SC2086 # a space-separated package list
+            go test "${tags[@]}" -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${test_selector:+"$test_selector"} $fresh_packages -json \
+              | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL fresh" --json-out /tmp/go-test-fresh.json
+            status=$?
+            [ "$status" -eq 0 ] || test_status=$status
+            cat /tmp/go-test-fresh.json >> /tmp/go-test.json
+            profiles+=("$fresh_profile")
+          fi
+          if [ -n "$cached_packages" ]; then
+            # shellcheck disable=SC2086 # a space-separated package list
+            go test "${tags[@]}" -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${test_selector:+"$test_selector"} $cached_packages -json \
+              | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-cached.json
+            status=$?
+            [ "$status" -eq 0 ] || test_status=$status
+            cat /tmp/go-test-cached.json >> /tmp/go-test.json
+            profiles+=("$cached_profile")
+          fi
+          # One set-mode profile for the upload: one mode line, then every
+          # block from both passes.
+          echo "mode: set" > coverage.out
+          for profile in "${profiles[@]}"; do
+            [ -f "$profile" ] && tail -n +2 "$profile" >> coverage.out
+          done
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test.json
+          summary_status=$?
+          if [ "$summary_status" -ne 0 ]; then
+            exit "$summary_status"
+          fi
+          exit "$test_status"
+
+      - name: Upload test timing
+        # Not named go-test-json-*: the shard drift job reads those as race
+        # timings, and no-race seconds would underweight every race shard.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-test-json-${{ matrix.variant }}-go126-${{ matrix.shard }}
+          path: /tmp/go-test.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Verify coverage profile
+        # Uploading is best-effort telemetry; producing a real profile is not.
+        run: bash scripts/check-coverage-profile.sh coverage.out
+
+      - name: Upload coverage
+        # Enterprise profiles exclude Apache-only runtime stubs, so both variants
+        # upload. Uploader failures are telemetry failures; codecov/* gates
+        # coverage, and the Codecov CLI's own key fetch fails intermittently.
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        with:
+          files: ./coverage.out
+          fail_ci_if_error: false
+
+      # Go marks a cache entry used by touching it, so files still older than
+      # the start marker were restored and never needed. Dropping them keeps
+      # each entry to what its commit's tree uses instead of every earlier
+      # commit's leftovers. Go refreshes a used entry's mtime only when it is at least an
+      # hour old (mtimeInterval in cmd/go/internal/cache), so an entry written
+      # less than an hour before this run can be in use without being touched.
+      # The cutoff therefore sits an hour before the start marker; anything
+      # newer is kept.
+      - name: Prune unused Go cache entries
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true' }}
+        env:
+          GO_CACHE_DIR: ${{ steps.go-cache-key.outputs.dir }}
+        run: |
+          set -euo pipefail
+          before="$(du -sh "$GO_CACHE_DIR" | cut -f1)"
+          touch -r "$RUNNER_TEMP/go-cache-start" -d '-1 hour' "$RUNNER_TEMP/go-cache-cutoff"
+          find "$GO_CACHE_DIR" -type f ! -newer "$RUNNER_TEMP/go-cache-cutoff" -delete
+          echo "Go cache: ${before} before pruning, $(du -sh "$GO_CACHE_DIR" | cut -f1) after"
+
+      - name: Save Go build and test-result cache
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.go-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ steps.go-cache-key.outputs.dir }}
+          key: go-test-v2-${{ matrix.variant }}-${{ matrix.shard }}-${{ steps.go-cache-key.outputs.go }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+
+      - name: Upload receipt-load failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-load-${{ matrix.variant }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/receipt-load-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  test-oss-go127:
+    needs: [security-scan, changed-files]
+    # Runs only on pull requests or merge groups that change the Go toolchain
+    # (see the changed-files job). release.yaml proves every shard on the pinned Go 1.27
+    # before a tag. Running it on every PR and main push only ever caught timing
+    # flakes, never a version-specific failure, while its race jobs were the
+    # largest share of runner queue time for every overlapping run.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.changed-files.outputs.go_toolchain == 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    name: race-oss (1.27, ${{ matrix.shard }})
+    # Two 31-minute whole-command attempts, kill grace, plus setup and upload.
+    timeout-minutes: 68
+    strategy:
+      fail-fast: false
+      # Size for GitHub Team's 60 standard concurrent jobs:
+      # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
+      # Two 25-shard race matrices get 10 slots each (three waves). The PR also
+      # has 22 unit shards and 23 companion jobs, plus up to 16 jobs in other
+      # PR workflows. Those short jobs can queue initially; after they drain,
+      # the 20 race slots leave 40 for other PRs to make progress. Re-size if
+      # the plan limit, job counts, or ordinary PR workload (~52 jobs) changes.
+      max-parallel: 10
+      matrix:
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Verify dependencies
+        run: bash scripts/ci-retry.sh go mod verify
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Run tests (OSS)
+        env:
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
+          TEST_LABEL: OSS Go 1.27 ${{ matrix.shard }}
+          TEST_SHARD: ${{ matrix.shard }}
+          # Advisory test-step budget: warns when a shard drifts toward the
+          # 15-minute end-to-end goal so its weights get refreshed. Never fails.
+          SHARD_BUDGET_SECONDS: '600'
+          # Hard ceiling for one top-level test. The planner places whole
+          # top-level tests, so one test this slow overloads its shard; the
+          # summarizer fails the shard and names the test to split.
+          TEST_CEILING_SECONDS: '300'
+        run: |
+          set -o pipefail
+          set +e
+          packages="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD")" || exit $?
+          # proxy-N and scanner-N run disjoint halves of one package tree's tests.
+          test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          package_parallelism=2
+          if [[ "$TEST_SHARD" == proxy-* ]]; then
+            package_parallelism=1
+          fi
+          bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
+            go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
+            | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-oss.json
+          test_status=$?
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-oss.json
+          summary_status=$?
+          if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
+            echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
+          fi
+          if [ "$summary_status" -ne 0 ]; then
+            exit "$summary_status"
+          fi
+          exit "$test_status"
+
+      - name: Upload test timing
+        # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
+        # the shard weights from real runner timings.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-oss-go127-${{ matrix.shard }}
+          path: /tmp/go-test-oss.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload receipt-load failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-load-test-oss-go127-${{ matrix.shard }}
+          path: ${{ runner.temp }}/receipt-load-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  test-enterprise-go126:
+    needs: [security-scan]
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    name: race-enterprise (1.26, ${{ matrix.shard }})
+    # Two 31-minute whole-command attempts (62m), 15 minutes to classify a
+    # failure, and 6 minutes for setup, kill grace, and upload. The classifier
+    # runs only after a failure, and the step still has to reach its own exit:
+    # a job timeout cancels the shard before that exit and skips the timing upload.
+    timeout-minutes: 83
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Verify dependencies
+        run: bash scripts/ci-retry.sh go mod verify
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Run tests (enterprise race)
+        env:
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
+          TEST_LABEL: enterprise race Go 1.26 ${{ matrix.shard }}
+          TEST_SHARD: ${{ matrix.shard }}
+          # Advisory test-step budget: warns when a shard drifts so its weights
+          # get refreshed. Never fails.
+          SHARD_BUDGET_SECONDS: '600'
+          # Hard ceiling for one top-level test. The planner places whole
+          # top-level tests, so one test this slow overloads its shard; the
+          # summarizer fails the shard and names the test to split.
+          TEST_CEILING_SECONDS: '300'
+        run: |
+          set -o pipefail
+          set +e
+          packages="$(python3 scripts/ci_test_packages.py --tags enterprise --shard "$TEST_SHARD")" || exit $?
+          # proxy-N and scanner-N run disjoint halves of one package tree's tests.
+          test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          package_parallelism=2
+          if [[ "$TEST_SHARD" == proxy-* ]]; then
+            # The proxy shard has two race-instrumented packages. Running them
+            # sequentially lowers peak memory without serializing t.Parallel
+            # tests inside either package.
+            package_parallelism=1
+          fi
+          # Public runners are 4 vCPU, and -race multiplies scheduler pressure.
+          # Keep package and intra-package test fan-out below CPU count so
+          # deadline/timer tests are not starved by the shard matrix.
+          # go test's own -timeout must fire well inside the whole-command
+          # attempt deadline: only go test's timeout panic names the test that
+          # hung. With a 20m timeout and a 21m attempt, compile time let the
+          # attempt deadline win and the shard died without naming anything.
+          # The package timeout is a hang detector, not a performance gate.
+          # Hosted runner speed varies: unchanged scanner and mcp shards averaged
+          # 450s to 765s across main runs on Nov 7, and the tests running when
+          # the 15m timeout fired had been going for seconds. The tradeoff: a
+          # package can now grow past 15 minutes and still pass, including a
+          # product slowdown. Growth is flagged, not blocked, by the 600s warning
+          # and the weekly drift job; changed tests are still budget-checked on
+          # pull requests, and scan speed is measured by the benchmark gate.
+          bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
+            go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
+            | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-enterprise.json
+          test_status=$?
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-enterprise.json
+          summary_status=$?
+          if [ "$test_status" -ne 0 ]; then
+            # Diagnostic only: rerun the failed tests and label each flaky or
+            # deterministic. The shard keeps its failing status either way.
+            timeout --kill-after=10s 900 python3 scripts/ci_flake_report.py --tags enterprise --label "$TEST_LABEL" < /tmp/go-test-enterprise.json \
+              || echo "::warning title=Failure classification incomplete::the rerun of failed tests did not finish"
+          fi
+          if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
+            echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
+          fi
+          if [ "$summary_status" -ne 0 ]; then
+            exit "$summary_status"
+          fi
+          exit "$test_status"
+
+      - name: Upload test timing
+        # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
+        # the shard weights from real runner timings.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-enterprise-go126-${{ matrix.shard }}
+          path: /tmp/go-test-enterprise.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload receipt-load failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-load-test-enterprise-go126-${{ matrix.shard }}
+          path: ${{ runner.temp }}/receipt-load-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  test-enterprise-go127:
+    needs: [security-scan, changed-files]
+    # Runs only on pull requests or merge groups that change the Go toolchain
+    # (see the changed-files job). release.yaml proves every shard on the pinned Go 1.27
+    # before a tag. Running it on every PR and main push only ever caught timing
+    # flakes, never a version-specific failure, while its race jobs were the
+    # largest share of runner queue time for every overlapping run.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.changed-files.outputs.go_toolchain == 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    name: race-enterprise (1.27, ${{ matrix.shard }})
+    # Two 31-minute whole-command attempts, kill grace, plus setup and upload.
+    timeout-minutes: 68
+    strategy:
+      fail-fast: false
+      # Size for GitHub Team's 60 standard concurrent jobs:
+      # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
+      # Two 25-shard race matrices get 10 slots each (three waves). The PR also
+      # has 22 unit shards and 23 companion jobs, plus up to 16 jobs in other
+      # PR workflows. Those short jobs can queue initially; after they drain,
+      # the 20 race slots leave 40 for other PRs to make progress. Re-size if
+      # the plan limit, job counts, or ordinary PR workload (~52 jobs) changes.
+      max-parallel: 10
+      matrix:
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Verify dependencies
+        run: bash scripts/ci-retry.sh go mod verify
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Run tests (enterprise)
+        env:
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
+          TEST_LABEL: enterprise Go 1.27 ${{ matrix.shard }}
+          TEST_SHARD: ${{ matrix.shard }}
+          # Advisory test-step budget: warns when a shard drifts toward the
+          # 15-minute end-to-end goal so its weights get refreshed. Never fails.
+          SHARD_BUDGET_SECONDS: '600'
+          # Hard ceiling for one top-level test. The planner places whole
+          # top-level tests, so one test this slow overloads its shard; the
+          # summarizer fails the shard and names the test to split.
+          TEST_CEILING_SECONDS: '300'
+        run: |
+          set -o pipefail
+          set +e
+          packages="$(python3 scripts/ci_test_packages.py --tags enterprise --shard "$TEST_SHARD")" || exit $?
+          # proxy-N and scanner-N run disjoint halves of one package tree's tests.
+          test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          package_parallelism=2
+          if [[ "$TEST_SHARD" == proxy-* ]]; then
+            package_parallelism=1
+          fi
+          bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
+            go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
+            | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-enterprise.json
+          test_status=$?
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-enterprise.json
+          summary_status=$?
+          if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
+            echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
+          fi
+          if [ "$summary_status" -ne 0 ]; then
+            exit "$summary_status"
+          fi
+          exit "$test_status"
+
+      - name: Upload test timing
+        # Raw go test JSON, kept so scripts/ci_test_durations.py can refresh
+        # the shard weights from real runner timings.
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-test-json-enterprise-go127-${{ matrix.shard }}
+          path: /tmp/go-test-enterprise.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload receipt-load failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-load-test-enterprise-go127-${{ matrix.shard }}
+          path: ${{ runner.temp }}/receipt-load-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  test-subprocess-coverage:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Verify dependencies
+        run: bash scripts/ci-retry.sh go mod verify
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Collect sandbox subprocess coverage
+        run: bash scripts/coverage-with-subprocess.sh coverage-subprocess.out
+
+      - name: Verify coverage profile
+        # Uploading is best-effort telemetry; producing a real profile is not.
+        run: bash scripts/check-coverage-profile.sh coverage-subprocess.out
+
+      - name: Upload subprocess coverage
+        # Best-effort telemetry; see the Upload coverage step above. A Codecov
+        # uploader-integrity hiccup must not red this job when coverage collection
+        # itself succeeded.
+        continue-on-error: true
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        with:
+          files: ./coverage-subprocess.out
+          fail_ci_if_error: false
+
+  # Four race-enabled Guard conformance invocations, each with its own
+  # five-minute timeout. Split from subprocess coverage so neither job waits on
+  # the other.
+  guard-conformance:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Run Guard hostile-input conformance gate
+        run: bash scripts/check-guard-conformance.sh
+
+  test-replay-go126:
+    needs: [security-scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+      - name: Replay harness (deterministic regression)
+        run: make test-replay-harness
+
+  test-replay-go127:
+    needs: [security-scan]
+    # NOT gated behind the changed-files check the two heavy shard matrices
+    # below use: the CI topology contract (scripts/test_ci_workflow_topology.py)
+    # requires this job's needs to be exactly {security-scan}, because the
+    # test-go127 aggregate's fail-closed gate must be able to demand this
+    # single cheap job's real success unconditionally. It is also five minutes
+    # of "make test-replay-harness" with no shard fan-out, so skipping it on
+    # ordinary PRs was never where the runner-queue contention came from --
+    # that was the sixteen Go 1.27 race-test shard jobs in the matrices above.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+      - name: Replay harness (deterministic regression)
+        run: make test-replay-harness
+
+  # Run on every event so documentation-only PRs report success too. Main's
+  # complete race lane already measures all tests; only PR/queue candidates need
+  # this targeted pass. With --include-impacted this also race-checks a bounded
+  # intra-package impacted test sample ranked by companion file and symbol
+  # reference distance (cross-package consumer races remain proven by main's
+  # full race lane, and shared-helper slowdowns use weekly ci-shard-drift.yaml).
+  test-changed-race-go126:
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || (needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true')) }}
+    runs-on: ubuntu-latest
+    name: changed-test race (1.26, ${{ matrix.variant }})
+    # One 21-minute attempt and its retry; package runs keep -timeout=15m.
+    timeout-minutes: 48
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [oss, enterprise]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect test source changes
+        id: sources
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = push ]; then
+            echo "Main's complete race lane supplies measurements"
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            case "$EVENT_NAME" in
+              pull_request|merge_group) ;;
+              *) echo "Unknown changed-test event: $EVENT_NAME" >&2; exit 1 ;;
+            esac
+            # Resolve before the no-change path; a failed diff is not an empty one.
+            args=(--event "$EVENT_NAME" --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --github-output "$GITHUB_OUTPUT")
+            if [ "$EVENT_NAME" = pull_request ]; then args+=(--pr-head-sha "$PR_HEAD_SHA"); fi
+            range=$(python3 scripts/ci_diff_range.py "${args[@]}")
+            base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+            head=$(printf "%s\n" "$range" | sed -n "s/^head=//p")
+            status=0
+            git diff --quiet "$base" "$head" -- '*.go' || status=$?
+            case "$status" in
+              0) echo "No test source changes (no Go files changed); race measurement is a no-op"
+                 echo 'changed=false' >> "$GITHUB_OUTPUT" ;;
+              1) echo 'changed=true' >> "$GITHUB_OUTPUT" ;;
+              *) exit "$status" ;;
+            esac
+          fi
+
+      - name: Set up Go
+        if: steps.sources.outputs.changed == 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Download dependencies
+        if: steps.sources.outputs.changed == 'true'
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Measure changed tests and check shard budget
+        if: steps.sources.outputs.changed == 'true'
+        env:
+          # Both revisions must use setup-go's toolchain, without auto-upgrades.
+          GOTOOLCHAIN: local
+          RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
+          BASE_SHA: ${{ steps.sources.outputs.base }}
+          HEAD_SHA: ${{ steps.sources.outputs.head }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          base="$BASE_SHA"
+          tags=()
+          if [ "$VARIANT" = enterprise ]; then
+            tags=(--tags enterprise)
+          fi
+          python3 scripts/ci_test_packages.py "${tags[@]}" \
+            --changed-tests-base "$base" --changed-tests-head "$HEAD_SHA" \
+            --include-impacted --measure-changed-tests --json-out "changed-tests-${VARIANT}.json"
+
+      - name: Upload changed-test race timing
+        continue-on-error: true
+        if: ${{ !cancelled() && steps.sources.outputs.changed == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: changed-test-race-json-${{ matrix.variant }}-go126
+          path: |
+            changed-tests-${{ matrix.variant }}.json
+            changed-tests-${{ matrix.variant }}.selection.json
+            changed-tests-${{ matrix.variant }}.base.json
+            changed-tests-${{ matrix.variant }}.base.selection.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Upload receipt-load failure evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: receipt-load-changed-race-${{ matrix.variant }}
+          path: ${{ runner.temp }}/receipt-load-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  test-go126:
+    needs: [security-scan, changed-files, test-changed-race-go126, test-unit-go126, test-subprocess-coverage, guard-conformance, test-replay-go126]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    name: test (1.26)
+    timeout-minutes: 5
+    steps:
+      - name: Required check compatibility gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -u
+          # On a pull request or merge group, a skipped producer counts only when the
+          # classifier succeeded and said the change is documentation-only, or,
+          # on a merge group alone, that a green pull request run already
+          # tested this exact tree. Every other non-success result reds this
+          # required check.
+          test "${{ needs.security-scan.result }}" = "success"
+          if [ "$EVENT_NAME" != "push" ]; then
+            test "${{ needs.changed-files.result }}" = "success"
+          fi
+          if ! test "${{ needs.test-changed-race-go126.result }}" = "success"; then
+            if [ "$EVENT_NAME" = "push" ] || [ "${{ needs.test-changed-race-go126.result }}" != "skipped" ]; then
+              exit 1
+            fi
+            if [ "$EVENT_NAME" != "merge_group" ] || [ "${{ needs.changed-files.outputs.queue_tree_tested }}" != "true" ]; then
+              test "${{ needs.changed-files.outputs.docs_only }}" = "true"
+            fi
+          fi
+          echo "test-unit-go126 result: ${{ needs.test-unit-go126.result }}"
+          if ! test "${{ needs.test-unit-go126.result }}" = "success"; then
+            if [ "$EVENT_NAME" = "push" ] || [ "${{ needs.test-unit-go126.result }}" != "skipped" ]; then
+              exit 1
+            fi
+            if [ "$EVENT_NAME" != "merge_group" ] || [ "${{ needs.changed-files.outputs.queue_tree_tested }}" != "true" ]; then
+              test "${{ needs.changed-files.outputs.docs_only }}" = "true"
+            fi
+          fi
+          echo "test-subprocess-coverage result: ${{ needs.test-subprocess-coverage.result }}"
+          if ! test "${{ needs.test-subprocess-coverage.result }}" = "success"; then
+            if [ "$EVENT_NAME" = "push" ] || [ "${{ needs.test-subprocess-coverage.result }}" != "skipped" ]; then
+              exit 1
+            fi
+            if [ "$EVENT_NAME" != "merge_group" ] || [ "${{ needs.changed-files.outputs.queue_tree_tested }}" != "true" ]; then
+              test "${{ needs.changed-files.outputs.docs_only }}" = "true"
+            fi
+          fi
+          echo "guard-conformance result: ${{ needs.guard-conformance.result }}"
+          if ! test "${{ needs.guard-conformance.result }}" = "success"; then
+            if [ "$EVENT_NAME" = "push" ] || [ "${{ needs.guard-conformance.result }}" != "skipped" ]; then
+              exit 1
+            fi
+            if [ "$EVENT_NAME" != "merge_group" ] || [ "${{ needs.changed-files.outputs.queue_tree_tested }}" != "true" ]; then
+              test "${{ needs.changed-files.outputs.docs_only }}" = "true"
+            fi
+          fi
+          echo "test-replay-go126 result: ${{ needs.test-replay-go126.result }}"
+          test "${{ needs.test-replay-go126.result }}" = "success"
+
+  # Race lane rollup for main. It does not run on pull requests, where the race
+  # producers are skipped by design, so a skipped "race (1.26)" on a pull request
+  # means "not this lane's event", never "proven".
+  race-go126:
+    needs: [security-scan, test-oss-go126, test-enterprise-go126]
+    if: ${{ always() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    name: race (1.26)
+    timeout-minutes: 5
+    steps:
+      - name: Race lane gate
+        run: |
+          echo "security-scan result: ${{ needs.security-scan.result }}"
+          echo "test-oss-go126 result: ${{ needs.test-oss-go126.result }}"
+          echo "test-enterprise-go126 result: ${{ needs.test-enterprise-go126.result }}"
+          test "${{ needs.security-scan.result }}" = "success"
+          test "${{ needs.test-oss-go126.result }}" = "success"
+          test "${{ needs.test-enterprise-go126.result }}" = "success"
+
+  test-go127:
+    needs: [security-scan, changed-files, test-oss-go127, test-enterprise-go127, test-replay-go127]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    # "test (1.27)" is a required check name on every PR (see the branch
+    # ruleset), so it must exist even when the Go 1.27 race producers skip.
+    # On a pull request or merge group, require toolchain detection and a boolean
+    # output. Only an explicit false justifies skipped race producers, or, on
+    # a merge group alone, the classifier's proof that a green pull request run
+    # already tested this exact tree. On a push, the toolchain detector and race
+    # producers intentionally skip.
+    # Security scan and replay evidence must succeed on every event.
+    name: test (1.27)
+    timeout-minutes: 5
+    steps:
+      - name: Required check compatibility gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -u
+          # A bare `test ... || { ... }` compound does NOT reliably exit under
+          # bash's real -e semantics: a failing command on the left of `||`
+          # never triggers errexit, and neither does the right-hand block when
+          # its own last command fails as part of a further `&&`
+          # short-circuit. That combination let this gate print its own
+          # per-producer diagnostics and still exit 0 -- reproduced with an
+          # actual `bash -eo pipefail` run (GitHub Actions' real default
+          # shell) for a failed, an unknown, and an unexpectedly-skipped
+          # producer result. Every non-success path below exits explicitly
+          # instead of relying on the compound's own exit status.
+          test "${{ needs.security-scan.result }}" = "success"
+          if [ "$EVENT_NAME" != "push" ]; then
+            test "${{ needs.changed-files.result }}" = "success"
+            if [ "${{ needs.changed-files.outputs.go_toolchain }}" != "false" ]; then
+              test "${{ needs.changed-files.outputs.go_toolchain }}" = "true"
+            fi
+          fi
+
+          echo "test-oss-go127 result: ${{ needs.test-oss-go127.result }}"
+          if ! test "${{ needs.test-oss-go127.result }}" = "success"; then
+            if [ "${{ needs.test-oss-go127.result }}" != "skipped" ]; then
+              exit 1
+            fi
+            if [ "$EVENT_NAME" != "push" ]; then
+              if [ "$EVENT_NAME" != "merge_group" ] || [ "${{ needs.changed-files.outputs.queue_tree_tested }}" != "true" ]; then
+                test "${{ needs.changed-files.outputs.go_toolchain }}" = "false"
+              fi
+            fi
+          fi
+
+          echo "test-enterprise-go127 result: ${{ needs.test-enterprise-go127.result }}"
+          if ! test "${{ needs.test-enterprise-go127.result }}" = "success"; then
+            if [ "${{ needs.test-enterprise-go127.result }}" != "skipped" ]; then
+              exit 1
+            fi
+            if [ "$EVENT_NAME" != "push" ]; then
+              if [ "$EVENT_NAME" != "merge_group" ] || [ "${{ needs.changed-files.outputs.queue_tree_tested }}" != "true" ]; then
+                test "${{ needs.changed-files.outputs.go_toolchain }}" = "false"
+              fi
+            fi
+          fi
+
+          echo "test-replay-go127 result: ${{ needs.test-replay-go127.result }}"
+          test "${{ needs.test-replay-go127.result }}" = "success"
+
+  test-macos:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Verify native target is darwin/arm64
+        run: |
+          set -euo pipefail
+          echo "runner architecture: $RUNNER_ARCH"
+          go_target="$(go env GOOS)/$(go env GOARCH)"
+          echo "Go target: $go_target"
+          test "$RUNNER_ARCH" = "ARM64"
+          test "$go_target" = "darwin/arm64"
+
+      - name: Run sandbox tests (macOS seatbelt)
+        run: go test -race -count=1 ./internal/sandbox/...
+
+      - name: Verify cross-platform build
+        run: go build ./...
+
+  test-macos-intel:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    # GitHub's x64 image labels: https://github.com/actions/runner-images#available-images
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Verify native target is darwin/amd64
+        run: |
+          set -euo pipefail
+          echo "runner architecture: $RUNNER_ARCH"
+          go_target="$(go env GOOS)/$(go env GOARCH)"
+          echo "Go target: $go_target"
+          test "$RUNNER_ARCH" = "X64"
+          test "$go_target" = "darwin/amd64"
+
+      - name: Run sandbox tests (macOS seatbelt)
+        run: go test -race -count=1 ./internal/sandbox/...
+
+      - name: Verify cross-platform build
+        run: go build ./...
+
+  # Native Windows smoke lane. Pipelock had zero Windows CI, which let the
+  # recorder signing-key perm gate (#695) and the key-free MCP capture path
+  # (#696) regress on real Windows undetected. This is a TARGETED lane, not full
+  # parity: the full suite asserts Unix file modes that Go can't report on
+  # Windows (it derives FileMode from the read-only attribute, never the ACL),
+  # so internal/config still has ~27 permission-model failures here. So we run
+  # the OS-split predicate plus the load/capture paths that #695/#696 touch,
+  # scoped with -run. config's perm behavior is proven transitively by the
+  # secperm Windows test (all masks skip when secperm.Enforced is false).
+  # internal/config's test package previously could not COMPILE on Windows
+  # (syscall.Mkfifo), which `go build ./...` cannot catch because it never
+  # builds _test.go files. The scoped run below compiles that package so the
+  # break cannot return silently.
+  test-windows:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Verify native target is windows/amd64
+        shell: pwsh
+        run: |
+          Write-Output "runner architecture: $env:RUNNER_ARCH"
+          $goTarget = "$(go env GOOS)/$(go env GOARCH)"
+          Write-Output "Go target: $goTarget"
+          if ($env:RUNNER_ARCH -ne "X64") { throw "expected X64 runner, got $env:RUNNER_ARCH" }
+          if ($goTarget -ne "windows/amd64") { throw "expected windows/amd64 Go target, got $goTarget" }
+
+      - name: Verify Windows build (OSS + enterprise)
+        run: |
+          go build ./...
+          go build -tags enterprise ./...
+
+      # -race is intentionally omitted: it needs a CGO C compiler on the runner,
+      # a common source of unrelated red CI on Windows. The Linux matrix already
+      # runs the race detector across all code; this lane proves Windows
+      # functional behavior, not data races.
+      - name: secperm OS split (mode checks skipped on Windows)
+        run: go test -count=1 ./internal/secperm/...
+
+      - name: Discover classic and packaged desktop configurations
+        run: go test -count=1 -run "TestDiscoverClaudeWindowsLayouts" ./internal/discover/...
+
+      - name: Signing key / salt / header-file load at any reported mode (#695)
+        run: go test -count=1 -run "TestWindows" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
+
+      - name: Key-free MCP capture writer smoke (#696)
+        run: go test -count=1 -run "TestBuildCaptureWriter|TestParseCaptureEscrowKey" ./internal/cli/runtime/...
+
+      - name: Baseline no-follow reads work on Windows
+        run: go test -count=1 -run "TestWindows" ./internal/proxy/baseline/...
+
+      # Compiling this package is the point: it guards the Mkfifo-class break.
+      - name: internal/config test package builds on Windows
+        run: go test -count=1 -run "TestWindows" ./internal/config/...
+
+      - name: Built-in Schannel curl accepts intercepted certificates
+        run: go test -count=1 -run "^TestWindowsSchannelUsesCRLDistributionPoint$" ./internal/certgen/
+
+      - name: Replace and roll back a running Windows executable
+        run: go test -count=1 ./internal/cli/selfupdate/...
+
+  test-windows-arm64:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Verify native target is windows/arm64
+        shell: pwsh
+        run: |
+          Write-Output "runner architecture: $env:RUNNER_ARCH"
+          $goTarget = "$(go env GOOS)/$(go env GOARCH)"
+          Write-Output "Go target: $goTarget"
+          if ($env:RUNNER_ARCH -ne "ARM64") { throw "expected ARM64 runner, got $env:RUNNER_ARCH" }
+          if ($goTarget -ne "windows/arm64") { throw "expected windows/arm64 Go target, got $goTarget" }
+
+      - name: Verify Windows build (OSS + enterprise)
+        run: |
+          go build ./...
+          go build -tags enterprise ./...
+
+      # Keep this paired with test-windows. These targeted packages avoid the
+      # Unix permission assertions that make a full Windows suite misleading.
+      - name: secperm OS split (mode checks skipped on Windows)
+        run: go test -count=1 ./internal/secperm/...
+
+      - name: Discover classic and packaged desktop configurations
+        run: go test -count=1 -run "TestDiscoverClaudeWindowsLayouts" ./internal/discover/...
+
+      - name: Signing key / salt / header-file load at any reported mode (#695)
+        run: go test -count=1 -run "TestWindows" ./internal/signing/... ./internal/contract/privacy/... ./internal/cli/runtime/... ./internal/recorder/...
+
+      - name: Key-free MCP capture writer smoke (#696)
+        run: go test -count=1 -run "TestBuildCaptureWriter|TestParseCaptureEscrowKey" ./internal/cli/runtime/...
+
+      - name: Baseline no-follow reads work on Windows
+        run: go test -count=1 -run "TestWindows" ./internal/proxy/baseline/...
+
+      - name: internal/config test package builds on Windows
+        run: go test -count=1 -run "TestWindows" ./internal/config/...
+
+      - name: Replace and roll back a running Windows executable
+        run: go test -count=1 ./internal/cli/selfupdate/...
+
+  # Native linux/arm64 lane. GoReleaser publishes a linux/arm64 binary
+  # (.goreleaser.yaml) and no job has ever executed a test on that architecture,
+  # so three of six published Go targets ran zero tests. arm64 is not a
+  # theoretical target here: it is Graviton, Ampere, Apple Silicon Linux VMs, and
+  # the single-board machines an evaluator is most likely to reach for.
+  #
+  # The architecture is load-bearing for containment, not incidental. seccomp is
+  # built only for linux && amd64 (internal/sandbox/seccomp_linux.go), so an
+  # arm64 binary composes against seccomp_other.go and reports that layer
+  # unavailable. In the CLI's default non-strict mode a missing layer reduces
+  # containment and only logs it, so the arm64 degradation path is exactly the
+  # behavior that most needs a test and had none. The seccomp tests themselves
+  # are tagged linux && amd64 and stay out of this lane by construction; what
+  # runs here is the shared sandbox code deciding what to do when a layer is
+  # absent.
+  #
+  # TARGETED, like the macOS and Windows lanes above, not full parity. The amd64
+  # matrix remains the exhaustive lane.
+  test-linux-arm64:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Verify native target is linux/arm64
+        run: |
+          set -euo pipefail
+          echo "runner architecture: $RUNNER_ARCH"
+          go_target="$(go env GOOS)/$(go env GOARCH)"
+          echo "Go target: $go_target"
+          test "$RUNNER_ARCH" = "ARM64"
+          test "$go_target" = "linux/arm64"
+
+      # A published target that has never been compiled natively can break in
+      # ways cross-compilation catches and ways it does not, and `go build` never
+      # builds _test.go files, so a test package that cannot compile on arm64
+      # would stay invisible to it.
+      - name: Verify arm64 build (OSS + enterprise)
+        run: |
+          go build ./...
+          go build -tags enterprise ./...
+
+      - name: Sandbox behavior without Pipelock's seccomp filter
+        run: go test -race -count=1 ./internal/sandbox/...
+
+      # Preflight and diagnose are what tell an operator which layers they are
+      # actually getting. On arm64 they must report seccomp as unavailable
+      # rather than claiming it.
+      # `go test -run NAME` exits 0 when the filter matches NOTHING, including
+      # when a build tag excludes the file entirely. Both guards below are tagged
+      # `linux && !amd64`, so a tag drift, a rename, or a package move would leave
+      # this lane green while proving nothing: the exact failure this job exists to
+      # catch, relocated into the check. Assert the named test actually ran.
+      - name: Preflight reports the real arm64 layer set
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run TestDetectAndPreflightReportSeccompUnavailableWithoutFilter \
+            ./internal/sandbox/... | tee /tmp/arm64-preflight.log
+          grep -q '^--- PASS: TestDetectAndPreflightReportSeccompUnavailableWithoutFilter' /tmp/arm64-preflight.log
+
+      - name: Diagnose reports the real arm64 layer set
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -v -run TestDiagnoseReportsSeccompUnavailableWithoutFilter \
+            ./internal/cli/diag/... | tee /tmp/arm64-diagnose.log
+          grep -q '^--- PASS: TestDiagnoseReportsSeccompUnavailableWithoutFilter' /tmp/arm64-diagnose.log
+
+  # Exercise the browser target's concrete fail-closed filesystem fallbacks,
+  # then compile the same contracts for WASI and AIX so build-tag gaps cannot
+  # silently remove their implementations.
+  test-unsupported-filesystems:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Run browser target fallback contracts
+        run: GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -count=1 -run "TestOpenRegularNonblockingFailsClosedOnUnsupportedPlatform|TestEvidenceFileOperationsFailClosedOnUnsupportedPlatform|TestLoadSaltFileFailsClosedOnUnsupportedPlatform|TestMCPAckKeyFileSourceRefusedOnBrowserTarget" ./internal/securefile/... ./internal/recorder/... ./internal/contract/privacy/...
+
+      - name: Compile WASI fallback contracts
+        run: |
+          GOOS=wasip1 GOARCH=wasm go test -c -o /tmp/securefile-wasi.test ./internal/securefile
+          GOOS=wasip1 GOARCH=wasm go test -c -o /tmp/recorder-wasi.test ./internal/recorder
+          GOOS=wasip1 GOARCH=wasm go test -c -o /tmp/license-wasi.test ./internal/license
+          GOOS=wasip1 GOARCH=wasm go test -c -o /tmp/privacy-wasi.test ./internal/contract/privacy
+
+      - name: Compile AIX fallback contracts
+        run: |
+          GOOS=aix GOARCH=ppc64 go test -c -o /tmp/recorder-aix.test ./internal/recorder
+          GOOS=aix GOARCH=ppc64 go test -c -o /tmp/license-aix.test ./internal/license
+
+  lint:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: golangci-lint (OSS)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.15.0
+          skip-cache: true
+
+
+  # Same linter, enterprise build graph. A separate job so the two passes run
+  # side by side instead of back to back.
+  lint-enterprise:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: golangci-lint (enterprise)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.15.0
+          skip-cache: true
+          args: --build-tags enterprise
+
+  # Repository policy checks that used to run after golangci-lint in the lint
+  # job. They need no lint result, so running them beside lint keeps both
+  # jobs well inside the shard budget instead of one eleven-minute job.
+  lint-policy:
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || needs.changed-files.outputs.queue_tree_tested != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Python pin policy
+        run: bash scripts/check-python-pins.sh
+
+      # The release-tooling tests read the release workflow as parsed YAML rather
+      # than as text, so PyYAML is a real dependency of this job. It is installed
+      # hash-pinned rather than taken from whatever the runner image happens to
+      # ship, because an undeclared dependency that works today breaks silently
+      # when the image changes.
+      - name: Install pinned release-tooling test dependencies
+        run: pip install --require-hashes -r .github/requirements-scripts-test.txt
+
+      # Release-tooling tests had no PR-time runner, so breaks stayed invisible
+      # until tag time. The pattern covers both test_*.py and *_test.py modules.
+      - name: Release tooling unit tests
+        run: python3 scripts/run_script_tests.py
+
+      - name: Test stability policy
+        run: bash scripts/check-test-stability.sh
+
+      - name: Config consumption policy
+        run: bash scripts/check-config-consumption.sh
+
+      - name: Codecov upload count matches the shard matrix
+        run: bash scripts/check-codecov-upload-count.sh
+
+      - name: Release workflow proves every Go minor main proves
+        run: bash scripts/check-go-matrix.sh
+
+      - name: Clock-dependent literal policy
+        run: bash scripts/check-clock-literals.sh
+
+      - name: Subprocess test deadline scaling policy
+        run: bash scripts/check-test-deadline-scaling.sh
+
+      - name: Install documentation search dependency
+        run: bash scripts/ci-apt-install.sh ripgrep
+
+      - name: Documentation accuracy and local links
+        run: make docs-check
+
+      - name: Source file headers
+        run: make source-header-check
+
+      - name: Shard load budget (OSS)
+        run: python3 scripts/ci_test_packages.py --check-budget
+
+      - name: Shard load budget (enterprise)
+        run: python3 scripts/ci_test_packages.py --tags enterprise --check-budget
+
+  # Builds and boots every shipped example, then rebuilds the binary twice to
+  # prove the OSS build is reproducible. All of it compiles; none of it needs
+  # the lint-policy checks, so it runs beside them.
+  config-examples:
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || needs.changed-files.outputs.queue_tree_tested != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Config example startability policy
+        run: bash scripts/check-config-examples.sh
+
+      # Released binaries are built with the enterprise tag, so the shipped
+      # examples must also check and boot against that build shape.
+      - name: Config example startability policy (enterprise build)
+        run: |
+          go build -tags enterprise -o "$RUNNER_TEMP/pipelock-enterprise" ./cmd/pipelock
+          bash scripts/check-config-examples.sh "$RUNNER_TEMP/pipelock-enterprise"
+
+      - name: Reproducible OSS build
+        if: ${{ github.event_name == 'push' || needs.changed-files.outputs.docs_only != 'true' }}
+        run: make reproducible-build-check
+
+  # Test files are compiled by `go test`, never by `go build`, so a test file
+  # that references a symbol guarded to one architecture makes an entire test
+  # package uncompilable there while every build job stays green. That is not
+  # hypothetical: internal/sandbox's test package could not compile on
+  # linux/arm64 at all, because coverage_deep_test.go was tagged plain linux
+  # while the seccomp filter builder and BPF helpers it calls exist only under
+  # linux && amd64. A published target therefore had zero sandbox test coverage
+  # and nothing said so. The same shape hit internal/config on Windows via
+  # syscall.Mkfifo.
+  #
+  # `go vet` compiles test files, so cross-targeting it catches the class on this
+  # amd64 runner without needing hardware for every target. Keep the expensive
+  # cross-target pass separate from lint so neither job consumes the other's
+  # timeout budget.
+  test-cross-target:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    name: test-cross-target (${{ matrix.target }})
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Published targets other than the runner's own linux/amd64.
+        target: ['linux/arm64', 'darwin/amd64', 'darwin/arm64', 'windows/amd64', 'windows/arm64']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Test code compiles for the published target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          GOOS="${TARGET%%/*}" GOARCH="${TARGET##*/}" go vet ./...
+          GOOS="${TARGET%%/*}" GOARCH="${TARGET##*/}" go vet -tags enterprise ./...
+
+  helm:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Helm
+        uses: Azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: v3.20.2
+
+      - name: Verify Helm chart
+        run: bash scripts/check-helm-chart.sh
+
+  govulncheck:
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    # It still runs on a merge group whose tree a green pull request run
+    # already tested: its verdict depends on the live vulnerability database,
+    # not only the tree, so an advisory published since then must be seen.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          # Pin the exact patched release. govulncheck analyzes the active
+          # toolchain's stdlib (go env GOVERSION), so the setup-go version is the
+          # lever, not the go.mod directive. Go 1.26.11 fixes GO-2026-6859 in
+          # net/http. A float to '1.26' can lag on the
+          # actions/go-versions manifest, so the scan stays red until the
+          # manifest publishes the patched toolchain. An EXACT version makes
+          # setup-go fall back to a direct download from the official Go
+          # distribution, bypassing the manifest.
+          #
+          # This job scans the same 1.26 toolchain release.yaml builds the
+          # shipped binaries with, so a green scan here covers the released
+          # artifact only while the two pins match. Move them together; the
+          # release pins were found trailing this one on 2026-09-05.
+          #
+          # THIS PIN GOES STALE BY DESIGN. Every Go patch release that fixes a
+          # reachable stdlib advisory turns this job red repo-wide until the pin
+          # moves, which is what happened on 2026-08-13. Bump it here and in the
+          # assertion below, together; they are asserted equal on purpose so a
+          # half-done bump fails loudly instead of scanning the wrong toolchain.
+          # Revert to '1.26' + check-latest for steady-state self-healing once
+          # the manifest reliably carries the newest patch.
+          go-version: '1.26.11'
+          check-latest: true
+
+      - name: Verify Go version
+        # Fail loud if setup-go silently resolved a different stdlib (e.g. a
+        # stale cached 1.26.3) instead of letting a wrong toolchain false-green.
+        run: |
+          got="$(go env GOVERSION)"
+          echo "GOVERSION=$got"
+          test "$got" = "go1.26.11"
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+
+      - name: Reject unsafe OpenPGP packages
+        run: |
+          set -euo pipefail
+          dependencies=$(mktemp)
+          trap 'rm -f "$dependencies"' EXIT
+          {
+            go list -deps ./...
+            go list -tags enterprise -deps ./...
+          } > "$dependencies"
+          if grep -Eq '^golang\.org/x/crypto/openpgp(/|$)' "$dependencies"; then
+            echo "unsafe OpenPGP package detected in dependency graph" >&2
+            exit 1
+          fi
+
+      - name: Run govulncheck
+        # Scan both build graphs. Enterprise-only packages can make a vulnerable
+        # dependency reachable even when the default build remains clean.
+        run: |
+          default_status=0
+          enterprise_status=0
+          govulncheck ./... || default_status=$?
+          govulncheck -tags enterprise ./... || enterprise_status=$?
+          if (( default_status != 0 || enterprise_status != 0 )); then
+            echo "govulncheck failed: default=$default_status enterprise=$enterprise_status" >&2
+            exit 1
+          fi
+
+  # Informational only: deliberately absent from the required build gate.
+  benchmark-allocations:
+    needs: [security-scan, changed-files]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.security-scan.result == 'success' && needs.changed-files.outputs.benchmark_alloc == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # The default checkout is the pull request merged into its base, so the
+      # base tip is the comparison point and the delta is exactly this change.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Compare base and merged allocations
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/benchmark-base"
+          output="$RUNNER_TEMP/benchmark-allocations"
+          range=$(python3 scripts/ci_diff_range.py --event pull_request --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --head-sha "$HEAD_SHA")
+          resolved_base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+          git worktree add --detach "$baseline" "$resolved_base"
+          mkdir -m 750 "$output"
+          # A failed comparison still publishes the report it wrote, then keeps
+          # the script's own exit status.
+          status=0
+          python3 scripts/bench_run.py --alloc-report \
+            --baseline "$baseline" --candidate "$PWD" --output "$output" || status=$?
+          if [[ -f "$output/allocation-summary.md" ]]; then
+            cat "$output/allocation-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+  benchmark-throughput:
+    needs: [security-scan, changed-files]
+    # Runs unless the classifier positively said no change applies: a failed
+    # or missing classification measures rather than reporting a skip.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.security-scan.result == 'success' && needs.changed-files.outputs.benchmark_throughput != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Base and head run interleaved on this one runner, so the comparison
+      # is a paired measurement rather than two runners' absolute numbers.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Compare base and merged text DLP throughput
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/throughput-base"
+          output="$RUNNER_TEMP/throughput-gate"
+          range=$(python3 scripts/ci_diff_range.py --event pull_request --base-sha "$BASE_SHA" --pr-head-sha "$PR_HEAD_SHA" --head-sha "$HEAD_SHA")
+          resolved_base=$(printf "%s\n" "$range" | sed -n "s/^base=//p")
+          git worktree add --detach "$baseline" "$resolved_base"
+          mkdir -m 750 "$output"
+          status=0
+          python3 scripts/bench_throughput_gate.py \
+            --baseline "$baseline" --candidate "$PWD" --output "$output" || status=$?
+          if [[ -f "$output/throughput-summary.md" ]]; then
+            cat "$output/throughput-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+  benchmark-smoke:
+    needs: [security-scan, changed-files]
+    # Go-change PRs and benchmark-input changes; every main push also runs.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && (github.event_name == 'push' || needs.changed-files.outputs.benchmark_smoke == 'true') && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Run every benchmark once
+        # Includes fixture-backed cases using credential-free generated inputs.
+        run: make bench-smoke
+
+  # Compile in parallel with tests and lint so a successful critical path does
+  # not pay the build cost after the slowest test shard has already finished.
+  build-binaries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [security-scan, changed-files]
+    # Skipped only on a documentation-only pull request; see changed-files.
+    if: ${{ !cancelled() && needs.security-scan.result == 'success' && needs.changed-files.outputs.docs_only != 'true' && needs.changed-files.outputs.queue_tree_tested != 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.26'
+
+      - name: Build binary
+        run: |
+          VERSION=$(./scripts/git-version.sh)
+          go build -trimpath -ldflags "-s -w \
+            -X github.com/luckyPipewrench/pipelock/internal/cliutil.Version=$VERSION \
+            -X github.com/luckyPipewrench/pipelock/internal/proxy.Version=$VERSION" \
+            -o pipelock ./cmd/pipelock
+
+      - name: Verify binary runs
+        run: ./pipelock --version
+
+      - name: Build binary (enterprise)
+        run: |
+          VERSION=$(./scripts/git-version.sh)
+          go build -tags enterprise -trimpath -ldflags "-s -w \
+            -X github.com/luckyPipewrench/pipelock/internal/cliutil.Version=$VERSION \
+            -X github.com/luckyPipewrench/pipelock/internal/proxy.Version=$VERSION" \
+            -o pipelock-enterprise ./cmd/pipelock
+
+      - name: Verify enterprise binary runs
+        run: ./pipelock-enterprise --version
+
+      - name: Cross-build Windows binaries (enterprise)
+        run: |
+          GOOS=windows GOARCH=amd64 go build -tags enterprise -trimpath -o /tmp/pipelock-windows-amd64.exe ./cmd/pipelock
+          GOOS=windows GOARCH=arm64 go build -tags enterprise -trimpath -o /tmp/pipelock-windows-arm64.exe ./cmd/pipelock
+
+  # The /review caller calls a reusable workflow in pipelab-org/agent-review,
+  # so without this job nothing here notices the caller drifting: inherited or
+  # extra secrets, a branch instead of a commit, another repository, or wider
+  # permissions. It runs the pinned engine revision's own caller contract against
+  # the caller and profile, read as data. The accepted caller text lives only in
+  # that contract and the pin lives only in the caller, so neither is copied here.
+  # It holds no secrets and only a read token, and it never skips.
+  agent-review-contract:
+    needs: [security-scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: caller
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/agent-review.yaml
+            .github/agent-review.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Read the pinned engine revision
+        id: pin
+        run: |
+          set -euo pipefail
+          caller=caller/.github/workflows/agent-review.yaml
+          # grep exits 1 for no match; anything else means the caller is unreadable.
+          status=0
+          uses="$(grep -E '^[[:space:]-]*uses:' "$caller" | sort -u)" || status=$?
+          if [ "$status" -gt 1 ]; then
+            echo "agent review caller could not be read" >&2
+            exit 1
+          fi
+          # The template calls the engine from several jobs. Every call must be
+          # one identical line: the engine repository at one full commit SHA.
+          pattern='^    uses: pipelab-org/agent-review/\.github/workflows/agent-review-reusable\.yaml@[0-9a-f]{40} # main$'
+          if [ "$status" -ne 0 ] || [ "$(wc -l <<<"$uses")" -ne 1 ] || ! grep -Eq "$pattern" <<<"$uses"; then
+            echo "agent review caller must call pipelab-org/agent-review at a full commit SHA" >&2
+            exit 1
+          fi
+          pin="${uses##*@}"
+          pin="${pin%% *}"
+          echo "sha=$pin" >> "$GITHUB_OUTPUT"
+
+      # GitHub also resolves a SHA that exists only in a fork of the engine, so
+      # the pin must be on the engine's main branch before its validator runs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pipelab-org/agent-review
+          ref: main
+          fetch-depth: 0
+          path: engine
+          persist-credentials: false
+
+      # A pull request may only move the pin forward. Any commit on engine main
+      # would pass the check above, including an older engine whose validator is
+      # weaker, so a pin the base branch already carries must be an ancestor of
+      # the new one. A base without a pin (first adoption) has nothing to compare.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          path: base
+          persist-credentials: false
+          sparse-checkout: |
+            .github/workflows/agent-review.yaml
+          sparse-checkout-cone-mode: false
+
+      - name: Read the base branch engine revision
+        id: base_pin
+        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        run: |
+          set -euo pipefail
+          caller=base/.github/workflows/agent-review.yaml
+          pattern='^    uses: pipelab-org/agent-review/\.github/workflows/agent-review-reusable\.yaml@[0-9a-f]{40} # main$'
+          if [ -f "$caller" ]; then
+            status=0
+            line="$(grep -E "$pattern" "$caller" | sort -u)" || status=$?
+            if [ "$status" -gt 1 ]; then
+              echo "base agent review caller could not be read" >&2
+              exit 1
+            fi
+            if [ "$status" -eq 1 ]; then
+              exit 0
+            fi
+            if [ "$(wc -l <<<"$line")" -ne 1 ]; then
+              echo "base agent review caller pins more than one engine revision" >&2
+              exit 1
+            fi
+            pin="${line##*@}"
+            pin="${pin%% *}"
+            echo "sha=$pin" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Require the pin on the engine main branch
+        env:
+          PIN: ${{ steps.pin.outputs.sha }}
+          BASE_PIN: ${{ steps.base_pin.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if ! git -C engine merge-base --is-ancestor "$PIN" HEAD; then
+            echo "agent review pin is not a commit on pipelab-org/agent-review main" >&2
+            exit 1
+          fi
+          if [ -n "${BASE_PIN:-}" ] && ! git -C engine merge-base --is-ancestor "$BASE_PIN" "$PIN"; then
+            echo "agent review pin $PIN is older than the base branch pin $BASE_PIN" >&2
+            exit 1
+          fi
+          git -C engine checkout --quiet --detach "$PIN"
+          if [ "$(git -C engine rev-parse HEAD)" != "$PIN" ]; then
+            echo "engine checkout does not match the agent review pin" >&2
+            exit 1
+          fi
+
+      - name: Validate the caller with the pinned engine contract
+        env:
+          PIN: ${{ steps.pin.outputs.sha }}
+          CALLER_WORKFLOW_REF: ${{ github.repository }}/.github/workflows/agent-review.yaml@refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          python3 -I engine/scripts/agent_review_contract.py --root caller --source-sha "$PIN"
+
+  # Helm remains a separate diagnostic job, but the required `build` context
+  # intentionally carries its result through `needs`. Keep that dependency
+  # until a separately approved ruleset change makes `helm` required itself.
+  # The parallel binary and cross-target producers also flow through this gate,
+  # so a compilation failure cannot present as a successful required build check.
+  # The agent review caller contract flows through it too and never skips.
+  build:
+    needs: [security-scan, changed-files, test-go126, test-go127, lint, lint-enterprise, lint-policy, config-examples, test-cross-target, helm, build-binaries, agent-review-contract, benchmark-smoke]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report required build evidence
+        env:
+          SECURITY_SCAN_RESULT: ${{ needs.security-scan.result }}
+          TEST_GO126_RESULT: ${{ needs.test-go126.result }}
+          TEST_GO127_RESULT: ${{ needs.test-go127.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          LINT_POLICY_RESULT: ${{ needs.lint-policy.result }}
+          LINT_ENTERPRISE_RESULT: ${{ needs.lint-enterprise.result }}
+          CONFIG_EXAMPLES_RESULT: ${{ needs.config-examples.result }}
+          CROSS_TARGET_RESULT: ${{ needs.test-cross-target.result }}
+          HELM_RESULT: ${{ needs.helm.result }}
+          BENCHMARK_SMOKE_RESULT: ${{ needs.benchmark-smoke.result }}
+          BENCHMARK_SMOKE_REQUIRED: ${{ needs.changed-files.outputs.benchmark_smoke }}
+          BUILD_BINARIES_RESULT: ${{ needs.build-binaries.result }}
+          AGENT_REVIEW_CONTRACT_RESULT: ${{ needs.agent-review-contract.result }}
+          CHANGED_FILES_RESULT: ${{ needs.changed-files.result }}
+          DOCS_ONLY: ${{ needs.changed-files.outputs.docs_only }}
+          QUEUE_TREE_TESTED: ${{ needs.changed-files.outputs.queue_tree_tested }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # test (1.27) accepts skipped upper-lane producers on a pull request
+          # because changed-files decided the Go toolchain did not change. A failed or
+          # cancelled classifier skips them too, so a pull request needs a
+          # successful classifier here before that skip counts as intentional.
+          if [ "$EVENT_NAME" != push ] && [ "$CHANGED_FILES_RESULT" != success ]; then
+            echo "changed-files did not succeed, so skipped upper-lane tests are not evidence" >&2
+            exit 1
+          fi
+          # On a merge group alone, a successful classifier may prove that a
+          # green pull request run already tested this exact tree; producers
+          # skipped for that reason are evidence, as for documentation-only.
+          tree_skip_ok=false
+          if [ "$EVENT_NAME" = merge_group ] && [ "$CHANGED_FILES_RESULT" = success ] && [ "$QUEUE_TREE_TESTED" = true ]; then
+            tree_skip_ok=true
+          fi
+          # A skipped smoke is intentional only when the successful classifier
+          # ruled out benchmark inputs or proved the tree already tested.
+          # Failure or cancellation never qualifies.
+          if [ "$BENCHMARK_SMOKE_RESULT" != success ]; then
+            if [ "$BENCHMARK_SMOKE_RESULT" != skipped ] || [ "$EVENT_NAME" = push ] || \
+               [ "$CHANGED_FILES_RESULT" != success ] || \
+               { [ "$BENCHMARK_SMOKE_REQUIRED" != false ] && [ "$tree_skip_ok" != true ]; }; then
+              echo "benchmark smoke evidence is incomplete or failed" >&2
+              exit 1
+            fi
+          fi
+          # A documentation-only pull request skips these producers on purpose.
+          # The skip is evidence only with a successful classifier that said so.
+          docs_skip_ok=false
+          if [ "$EVENT_NAME" != push ] && [ "$CHANGED_FILES_RESULT" = success ] && [ "$DOCS_ONLY" = true ]; then
+            docs_skip_ok=true
+          fi
+          for result in \
+            "$SECURITY_SCAN_RESULT" \
+            "$TEST_GO126_RESULT" \
+            "$TEST_GO127_RESULT" \
+            "$AGENT_REVIEW_CONTRACT_RESULT"; do
+            if [ "$result" != success ]; then
+              echo "required build evidence is incomplete or failed" >&2
+              exit 1
+            fi
+          done
+          for result in "$LINT_POLICY_RESULT" "$CONFIG_EXAMPLES_RESULT"; do
+            if [ "$result" = skipped ] && [ "$tree_skip_ok" = true ]; then
+              continue
+            fi
+            if [ "$result" != success ]; then
+              echo "required build evidence is incomplete or failed" >&2
+              exit 1
+            fi
+          done
+          for result in \
+            "$LINT_RESULT" \
+            "$LINT_ENTERPRISE_RESULT" \
+            "$CROSS_TARGET_RESULT" \
+            "$HELM_RESULT" \
+            "$BUILD_BINARIES_RESULT"; do
+            if [ "$result" = skipped ] && { [ "$docs_skip_ok" = true ] || [ "$tree_skip_ok" = true ]; }; then
+              continue
+            fi
+            if [ "$result" != success ]; then
+              echo "required build evidence is incomplete or failed" >&2
+              exit 1
+            fi
+          done
+
+      # Only after the gate above passed: record the tree this pull request run
+      # proved, so a merge group with the identical tree can reuse the result.
+      # The checker also requires the whole run to have succeeded.
+      - name: Record the tree this run proved
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          TESTED_TREE: ${{ needs.changed-files.outputs.tested_tree }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TESTED_TREE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "classifier reported no tested tree" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/ci-tested-tree"
+          printf '%s\n' "$TESTED_TREE" > "$RUNNER_TEMP/ci-tested-tree/tested-tree"
+
+      # Reuse is only an optimization: a failed upload leaves no artifact, the
+      # checker answers false, and the queue runs the full suite. It must not
+      # red this required check.
+      - name: Upload the tested tree
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-tested-tree
+          path: ${{ runner.temp }}/ci-tested-tree/tested-tree
+          retention-days: 7
+          if-no-files-found: error
+
+  # Operator-facing rollup only. Branch protection continues to evaluate the
+  # required producer checks independently.
+  pipelock-ci-summary:
+    needs: [security-scan, changed-files, test-go126, test-go127, test-macos, lint, build, govulncheck]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    name: Pipelock CI Summary
+    timeout-minutes: 5
+    steps:
+      - name: Report required check evidence
+        env:
+          SECURITY_SCAN_RESULT: ${{ needs.security-scan.result }}
+          TEST_GO126_RESULT: ${{ needs.test-go126.result }}
+          TEST_GO127_RESULT: ${{ needs.test-go127.result }}
+          MACOS_RESULT: ${{ needs.test-macos.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          GOVULNCHECK_RESULT: ${{ needs.govulncheck.result }}
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGED_FILES_RESULT: ${{ needs.changed-files.result }}
+          DOCS_ONLY: ${{ needs.changed-files.outputs.docs_only }}
+          QUEUE_TREE_TESTED: ${{ needs.changed-files.outputs.queue_tree_tested }}
+        run: |
+          set -euo pipefail
+          failed=0
+          summary="$GITHUB_STEP_SUMMARY"
+          printf '%s\n\n' '## Pipelock CI Summary' > "$summary"
+          printf '%s\n\n' '| Required check | Evidence |' >> "$summary"
+          printf '%s\n' '| --- | --- |' >> "$summary"
+
+          skip_reason=""
+          tree_reused=false
+          if [ "$EVENT_NAME" != push ] && [ "$CHANGED_FILES_RESULT" = success ] && [ "$DOCS_ONLY" = true ]; then
+            skip_reason="documentation only"
+          elif [ "$EVENT_NAME" = merge_group ] && [ "$CHANGED_FILES_RESULT" = success ] && [ "$QUEUE_TREE_TESTED" = true ]; then
+            skip_reason="tree already tested by a green pull request run"
+            tree_reused=true
+          fi
+
+          # A third argument marks a producer that may skip on purpose: "docs"
+          # only for a documentation-only pull request, "any" also for a merge
+          # group whose tree was already tested.
+          record_result() {
+            local name="$1"
+            local result="$2"
+            local docs_skippable="${3:-}"
+            if [ "$result" = skipped ] && [ -n "$docs_skippable" ] && [ -n "$skip_reason" ] && \
+               { [ "$docs_skippable" = any ] || [ "$tree_reused" = false ]; }; then
+              printf '| %s | skipped (%s) |\n' "$name" "$skip_reason" >> "$summary"
+              return
+            fi
+            printf '| %s | %s |\n' "$name" "$result" >> "$summary"
+            case "$result" in
+              success) ;;
+              *) failed=1 ;;
+            esac
+          }
+
+          record_result 'security-scan' "$SECURITY_SCAN_RESULT"
+          record_result 'test (1.26)' "$TEST_GO126_RESULT"
+          record_result 'test (1.27)' "$TEST_GO127_RESULT"
+          record_result 'test-macos' "$MACOS_RESULT" any
+          record_result 'lint' "$LINT_RESULT" any
+          record_result 'build' "$BUILD_RESULT"
+          record_result 'govulncheck' "$GOVULNCHECK_RESULT" docs
+
+          printf '\nCodeQL is separately required and runs in its own workflow; it is intentionally outside this summary.\n' >> "$summary"
+
+          if [ "$failed" -ne 0 ]; then
+            printf '\nOne or more required checks failed, were cancelled, skipped unexpectedly, or had unknown evidence.\n' >> "$summary"
+            exit 1
+          fi

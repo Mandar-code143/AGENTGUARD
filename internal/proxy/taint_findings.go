@@ -1,0 +1,63 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"slices"
+
+	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
+)
+
+func responseScanFindingKinds(result scanner.ResponseScanResult) []session.HostileFindingKind {
+	if result.Clean {
+		return nil
+	}
+	// Buffered handlers refuse the response when inspection fails. Keep any
+	// wording matches from completed checks, including those retained by Shield.
+	var kinds []session.HostileFindingKind
+	if len(result.Matches) > 0 {
+		kinds = append(kinds, session.FindingWording)
+	}
+	if len(kinds) == 0 {
+		if result.Failed() {
+			return nil
+		}
+		kinds = append(kinds, session.FindingUnattributed)
+	}
+	return session.MergeFindingKinds(kinds)
+}
+
+// Content findings expose aggregate markers. Preserve framing causes exposed
+// by sentinels, without parsing attacker-influenced error text for content kinds.
+func sseTaintFindingKinds(err error) []session.HostileFindingKind {
+	if IsSSEStreamFinding(err) {
+		return observedSSEFindingKinds(err)
+	}
+	return nil
+}
+
+// OnFinding itself establishes the old finding signal, even without a marker.
+func observedSSEFindingKinds(err error) []session.HostileFindingKind {
+	kinds := mcp.SSETaintFindingKinds(err)
+	if len(kinds) == 0 {
+		kinds = append(kinds, session.FindingUnattributed)
+	}
+	return session.MergeFindingKinds(kinds)
+}
+
+// sseStreamFindingIsWording reports whether an SSE stream finding carries a
+// prompt-injection wording cause. Audit text names wording only for those; a
+// stream stopped by DLP or by framing limits is a response scan finding.
+func sseStreamFindingIsWording(err error) bool {
+	return slices.Contains(mcp.SSETaintFindingKinds(err), session.FindingWording)
+}
+
+func upstreamResponseFindingKinds(result scanner.ResponseScanResult) []session.HostileFindingKind {
+	if result.Failed() {
+		return nil
+	}
+	return responseScanFindingKinds(result)
+}

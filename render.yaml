@@ -1,0 +1,39 @@
+# Render Blueprint for AGENTGUARD (Community-only Free Tier Web Service)
+# Validate against: https://render.com/docs/blueprint-spec
+
+services:
+  - type: web
+    name: agentguard-r5
+    runtime: docker
+    plan: free
+    dockerfilePath: ./deploy/render/Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: ENVIRONMENT
+        value: production
+      - key: REQUIRE_DATABASE_URL
+        value: "true"
+      - key: DATABASE_URL
+        sync: false # Set in Render Dashboard to Supabase Free PostgreSQL Pooler URL (sslmode=require)
+      - key: APP_SESSION_SECRET
+        generateValue: true
+      - key: AUDIT_SIGNING_KEY
+        sync: false # 64-char hex Ed25519 seed/key kept strictly outside the repository
+      - key: DEMO_MODE
+        value: "true"
+      - key: DEMO_ACCESS_CODE
+        sync: false # Set an evaluator access code in Render Dashboard
+      - key: DEMO_SEED_PASSWORD
+        sync: false # Optional password for seeded demo accounts
+      - key: ALLOWED_ORIGINS
+        sync: false # e.g. https://agentguard-r5.onrender.com
+      - key: SECURE_COOKIES
+        value: "true"
+      - key: LOG_LEVEL
+        value: info
+      - key: GEMINI_API_KEY
+        sync: false # Optional server-side key for OPTIONAL_LLM_AGENT mode

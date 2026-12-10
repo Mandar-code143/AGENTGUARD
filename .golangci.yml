@@ -1,0 +1,375 @@
+version: "2"
+
+linters:
+  enable:
+    - errcheck
+    - gosec
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - errname
+    - errorlint
+    - goconst
+    - godot
+    - misspell
+    - noctx
+    - predeclared
+    - revive
+    - unconvert
+    - unparam
+    - usestdlibvars
+    - wastedassign
+  exclusions:
+    rules:
+      # Go 1.26 deprecated the raw ecdsa coordinate fields. The Rekor log-key
+      # normalizer reads them to accept a P-256 key whose curve object is
+      # equivalent but not elliptic.P256() itself, which PublicKey.Bytes
+      # rejects, and its tests build such keys on purpose. Scoped to these
+      # files so a new raw-coordinate use elsewhere still fails lint.
+      - path: internal/anchor/(rekor|rekor_test|rekor_log_key_policy_test|normalize_p256_test)\.go
+        linters: [staticcheck]
+        text: 'SA1019: \(crypto/ecdsa\.PublicKey\)\.[XY] '
+      # The AARP SVID corpus generator derives fixed keys and signatures from
+      # raw scalars so the published corpus is reproducible byte for byte.
+      - path: sdk/conformance/aarp_svid_corpus_gen_test\.go
+        linters: [staticcheck]
+        text: 'SA1019: \(crypto/ecdsa\.(PrivateKey\)\.D|PublicKey\)\.[XY]) '
+      # Go 1.26 deprecated ReverseProxy.Director. Rewrite drops a
+      # client-supplied X-Forwarded-For instead of appending to it and sets
+      # the outbound Host, so moving these two proxies changes forwarding
+      # behavior and needs its own review.
+      - path: internal/(proxy/reverse|playground/broker/server)\.go
+        linters: [staticcheck]
+        text: 'SA1019: \(net/http/httputil\.ReverseProxy\)\.Director '
+      # gobwas/ws v1.5.0 deprecated ReadFrame because it reads a whole
+      # peer-declared payload. These tests read frames their own fixtures
+      # wrote. Production code reads headers and bounds payloads itself, so a
+      # ReadFrame call outside a test still fails lint.
+      - path: internal/(proxy|mcp|wsutil)/.*_test\.go
+        linters: [staticcheck]
+        text: 'SA1019: github\.com/gobwas/ws\.ReadFrame is deprecated'
+      - path: internal/proxy/proxy\.go
+        linters: [gosec]
+        text: "G704"
+      # These owned plain-HTTP redirect fixtures must return cookies through
+      # the real client jar. Secure cookies would suppress the behavior under
+      # test; HttpOnly and SameSite remain explicit. No production cookie is
+      # covered by this exception.
+      - path: ^internal/proxy/(browser_forward_redirect|browser_repro_contract)_test\.go$
+        linters: [gosec]
+        text: "G124"
+      # Native-thread regression tests compile a fixed checked-in C fixture
+      # and execute it, the test binary, or the installed Node runtime in fresh
+      # processes. These variable executable paths are resolved by the test;
+      # no external command input is accepted. Executable generated shim
+      # fixtures require executable permissions to exercise native discovery.
+      - path: ^internal/sandbox/seccomp_thread_linux_amd64_test\.go$
+        linters: [gosec]
+        text: "G204|G306"
+      # Descriptor-bound exec. Integrity verification hashes an opened file
+      # descriptor and must then execute THAT descriptor, so the bytes hashed
+      # and the bytes run are one inode rather than two independent name
+      # resolutions. golang.org/x/sys/unix at the pinned version exposes no
+      # Execveat wrapper, so the syscall is issued directly, which requires
+      # unsafe.Pointer for argv and env (G103), and the helper execs a path
+      # held in a variable (G204). Both are inherent to the mechanism. Scoped
+      # to this one file, and recorded here rather than as inline directives so
+      # the exception is reviewable in one place.
+      - path: internal/mcp/fdexec_linux\.go
+        linters: [gosec]
+        text: "G103|G204"
+      # The acknowledgment-key reload test loosens its synthetic key file to
+      # 0644 to prove a group-readable key is refused and revokes every
+      # acknowledgment. The file is in the test's own temporary directory.
+      - path: internal/cli/runtime/server_ack_listener_test\.go
+        linters: [gosec]
+        text: "G302"
+      # The MCP stdio proxy launches the server command the operator names
+      # after `pipelock mcp proxy --` (args[ArgsLenAtDash():] in
+      # internal/cli/runtime/mcp.go), directly or through the descriptor
+      # helper above. Like pipelock exec, no tool, upstream or client input
+      # selects the command. Pinned to the launch lines so any other exec
+      # site in these files is still checked.
+      - path: internal/mcp/(proxy|fdexec_linux)\.go
+        linters: [gosec]
+        text: "G702"
+        source: 'exec\.CommandContext\(ctx, (command\[0\], command\[1:\]|descriptorHelperPath, helperArgs)\.\.\.\)'
+      # The receipt-load harness launches the operator-named local binary it
+      # validated, with arguments it builds itself. No receipt, response or
+      # file content selects the command. Pin this to the constructor line
+      # so other command launches remain checked.
+      - path: ^scripts/receipt-load/proc\.go$
+        linters: [gosec]
+        text: "G702"
+        source: '^\s*cmd := exec\.CommandContext\(ctx, "pipelock"\)\s*$'
+      # An executable test fixture has to be executable, so 0600 is not an
+      # option for it.
+      # pipelock exec launches the command the operator names (G204, G702), and on
+      # Windows fills a typed job-limits struct passed by exact byte size
+      # (G103). Its tests re-run the test binary or fixed shell fixtures and
+      # make a fixture executable (G302). No external input selects a command.
+      # The CA write-failure test makes its cache directory read-only (0500)
+      # to force the failure, then restores 0750. The private-cache tests make
+      # cache entries writable by other accounts to prove they are tightened
+      # or refused. All are fixtures in the test's own temporary directory.
+      - path: ^internal/launchcontract/(ca_fault_linux|private_unix)_test\.go$
+        linters: [gosec]
+        text: "G302"
+      - path: ^internal/cli/exec/
+        linters: [gosec]
+        text: "G103|G204|G302|G702"
+      - path: internal/mcp/fdexec_linux_test\.go
+        linters: [gosec]
+        text: "G302|G306"
+      # Containment install tests make the staged Pipelock binary executable,
+      # as the installed binary must be, so 0600 or less cannot express it.
+      - path: internal/cli/contain/install_review_fixes_test\.go
+        linters: [gosec]
+        text: "G302"
+      # The published-service probe test widens the endpoint socket to 0666 to
+      # prove the probe rejects a socket other users can connect to. The socket
+      # lives in the test's own temporary directory.
+      - path: internal/cli/contain/published_services_test\.go
+        linters: [gosec]
+        text: "G302"
+      # The unit validation test runs the fixed systemd-analyze program over
+      # unit files the test itself rendered into its temporary directory.
+      - path: internal/cli/contain/network_namespace_test\.go
+        linters: [gosec]
+        text: "G204"
+      # The credential guard test runs the fixed bash program over the guard
+      # script it rendered into its own temporary directory.
+      - path: internal/cli/contain/credential_guard_linux_test\.go
+        linters: [gosec]
+        text: "G204"
+      # File-sentry coverage tests make a directory unreadable to prove the
+      # arming and doctor paths report an inaccessible subtree, then restore
+      # traversal so the temporary-directory cleanup can delete it. Restoring
+      # traversal needs the execute bit, so 0600 or less cannot express it and
+      # G302 is unsatisfiable for a directory. Recorded here rather than as
+      # inline directives, which this repository bans as net-new.
+      - path: internal/filesentry/watcher_test\.go
+        linters: [gosec]
+        text: "G302"
+      - path: internal/cli/diag/doctor_test\.go
+        linters: [gosec]
+        text: "G302"
+      # Workspace-change tests make a directory unreadable to prove the
+      # snapshot records it, then restore traversal for TempDir cleanup; they
+      # also read capsule files they just wrote in their own temporary directory,
+      # and one writes a deliberately world-readable file so the assertion can
+      # prove WriteJSON tightens an existing file rather than leaving it alone.
+      - path: internal/cli/contain/workspacediff/workspacediff_test\.go
+        linters: [gosec]
+        text: "G302|G304|G306"
+      # Workspace statement tests read the posture capsule they just emitted
+      # into their own temporary output directory to verify its binding.
+      - path: internal/cli/contain/workspace_statement_test\.go
+        linters: [gosec]
+        text: "G304"
+      # The config-mode contract test must SEED the exact loose mode the product
+      # refuses (0o640) so it can prove the installer tightens it. Creating it
+      # through os.WriteFile alone is not enough, because the umask silently
+      # reduces it and the assertion then proves nothing. The file lives in the
+      # test's own temporary directory.
+      - path: internal/cli/contain/config_mode_contract_test\.go
+        linters: [gosec]
+        text: "G302"
+      # The root filesystem canary creates its grant as root. The unprivileged
+      # agent has to traverse that directory, so other-execute is the mode the
+      # probe is proving. 0750 would hide the workspace from the agent and the
+      # pass case would fail for the wrong reason. The directory is under /tmp
+      # and removed when the test ends.
+      - path: internal/cli/contain/filesystem_root_linux_test\.go
+        linters: [gosec]
+        text: "G302"
+      # Canary failure tests make a directory unwritable, then restore traversal
+      # so TempDir cleanup can delete it. A directory needs the execute bit,
+      # so 0600 cannot express either mode and G302 is unsatisfiable. One call
+      # also passes a nil context because removeBounded treats nil as
+      # background; context.TODO would not reach that branch.
+      - path: internal/cli/contain/filesystem_probe_gaps_linux_test\.go
+        linters: [gosec]
+        text: "G302"
+      - path: internal/cli/contain/filesystem_probe_gaps_linux_test\.go
+        linters: [staticcheck]
+        text: "SA1012"
+      # The default-eval test removes search permission from a directory, then
+      # restores traversal so TempDir cleanup can delete it. A directory needs
+      # the execute bit, so 0600 cannot express the restored mode.
+      - path: internal/cli/contain/filesystem_profile_gaps_linux_test\.go
+        linters: [gosec]
+        text: "G302"
+      # Cleanup reads the sentinel it just wrote beside the canary tree to
+      # prove an unfollowed symlink did not delete it. The path is built inside
+      # the test's own directory.
+      - path: internal/cli/contain/filesystem_cleanup_linux_test\.go
+        linters: [gosec]
+        text: "G304"
+      # The canary script test runs bash, or unshare and then bash, on the
+      # generated script and on paths the test created in its temporary
+      # directory. Both program names are literals. Gosec still flags the call
+      # because the argument vector is assembled from those paths (G204).
+      # The bind-mount probe test puts a fake unshare on PATH in its own
+      # temporary directory. That fixture has to be executable, so 0600 cannot
+      # express it (G306).
+      - path: internal/cli/contain/filesystem_canary_script_linux_test\.go
+        linters: [gosec]
+        text: "G204|G306"
+      # The wrapper test writes a stub pipelock binary that the rendered
+      # launcher executes directly, so the stub needs the owner execute bit
+      # (G306). It then runs bash from exec.LookPath on the wrapper it wrote in
+      # its own temporary directory (G204).
+      - path: internal/cli/contain/filesystem_linux_test\.go
+        linters: [gosec]
+        text: "G204|G306"
+      # The missing-busctl classifier test executes a path that does not exist
+      # inside its temporary directory, to get the exact error a missing
+      # absolute executable returns.
+      - path: internal/cli/contain/filesystem_binds_linux_test\.go
+        linters: [gosec]
+        text: "G204"
+      # migrateScalarFile takes the destination's mode per call site. Its
+      # callers pass modeConfigSecret or modePinSecret, which are distinct
+      # policy classes that happen to carry the same numeric mode now that the
+      # config secret is 0o600. The parameter documents which class each file
+      # belongs to and keeps a future divergence a one-line change, so it stays
+      # even though unparam sees one value today.
+      - path: internal/cli/contain/config_migrate\.go
+        linters: [unparam]
+        text: "migrateScalarFile"
+      # Admission passes no extra reserve today. The parameter stays so a later
+      # caller can keep time for the manager call that follows the read without
+      # rewriting the retry loop.
+      - path: internal/cli/contain/lifecycle_linux\.go
+        linters: [unparam]
+        text: "retryLifecycleTypedObservation"
+
+      # statIDs converts the raw stat fields to uint64 because their widths
+      # differ across the platforms this file builds for: st_dev is int32 on
+      # darwin and uint64 on linux. The linter only ever analyses the linux
+      # definitions, so it reports the conversions as redundant; removing them
+      # makes the darwin build fail to compile.
+      - path: internal/cli/contain/workspacediff/ids_unix\.go
+        linters: [unconvert]
+      # CLI stream routing is proved by re-executing this test binary and
+      # reading the child's real stdout and stderr, because a test that installs
+      # its own writers is exactly what hid the routing bug it exists to catch.
+      # Re-exec means passing the resolved executable path to exec (G204). The
+      # path comes from os.Executable and the argument vector is constant; the
+      # pipelock arguments under test travel in an environment variable.
+      - path: internal/cli/stdout_routing_test\.go
+        linters: [gosec]
+        text: "G204"
+      # The MCP server command is operator-supplied by construction: it is the
+      # server the operator asked Pipelock to wrap. G204 fires on every branch
+      # that launches it, and this file now has several (descriptor-bound,
+      # warn-only compatibility, and integrity-disabled). Recorded once here
+      # rather than as a directive on each call site.
+      - path: internal/mcp/proxy\.go
+        linters: [gosec]
+        text: "G204"
+      # Config schema holds YAML-bound container fields for user-supplied
+      # tokens (APIToken, AuthToken, BearerTokens). These are NOT hardcoded
+      # credentials — gosec G117's "field name matches secret pattern"
+      # check is a false positive for config containers.
+      - path: internal/config/schema\.go
+        linters: [gosec]
+        text: "G117"
+      # goconst fires on repeated literal test fixture data where extracting
+      # constants hurts readability without finding real bugs. noctx stays
+      # enforced on tests so context-aware request/listener patterns required
+      # by AGENTS.md do not regress on tests.
+      - path: _test\.go$
+        linters: [goconst]
+      # Playground demo/evidence tooling launches only known local binaries:
+      # the web tool, toy agent, the model-agent wrapper, `pipelock contain`,
+      # and `go build`.
+      - path: cmd/pipelock-playground-toyagent/main\.go
+        linters: [gosec]
+        text: "G204"
+      - path: internal/playground/containment\.go
+        linters: [gosec]
+        text: "G204"
+      - path: internal/playground/containment_invm\.go
+        linters: [gosec]
+        text: "G204"
+      - path: internal/playground/liverun\.go
+        linters: [gosec]
+        text: "G204"
+      - path: internal/playground/liverun_test\.go
+        linters: [gosec]
+        text: "G204"
+      # live_llm_driver.go launches the model-agent wrapper binary (operator-
+      # configured path); the internal test builds + runs a local helper.
+      - path: internal/playground/live_llm_driver\.go
+        linters: [gosec]
+        text: "G204"
+      - path: internal/playground/live_llm_internal_test\.go
+        linters: [gosec]
+        text: "G204"
+      # shell_tools.go's run_command intentionally executes an arbitrary,
+      # model-supplied shell command. That is the demo's whole point: the agent
+      # has a real shell and Pipelock plus host kernel containment are the only
+      # controls. run_command is gated (AllowExec) so it is only ever offered on
+      # a host whose kernel contains the agent's egress.
+      - path: internal/playground/llmagent/shell_tools\.go
+        linters: [gosec]
+        text: "G204"
+      - path: internal/playground/orchestrate\.go
+        linters: [gosec]
+        text: "G204"
+      # The live-demo harness intentionally makes the temp binary directory
+      # cross-user executable so the contained agent user can run the built
+      # binaries after privilege drop. Artifact reads below are over freshly
+      # generated temp/packet dirs owned by the test/demo process.
+      - path: internal/playground/orchestrate\.go
+        linters: [gosec]
+        text: "(G302|G122)"
+      - path: internal/playground/liverun_test\.go
+        linters: [gosec]
+        text: "G122"
+      # liverun.go pins an RFC 5737 reserved IP literal as the bypass target;
+      # gosec G101 false-positives on the IP string — it is not a credential.
+      - path: internal/playground/liverun\.go
+        linters: [gosec]
+        text: "G101"
+      # The liveproof harness deliberately builds the shipped binary and runs
+      # it through customer-visible CLI/proxy surfaces.
+      - path: internal/liveproof/liveproof_test\.go
+        linters: [gosec]
+        text: "G204"
+  settings:
+    gosec:
+      excludes:
+        # Taint analysis rules — false positives for CLI tools and HTTP proxies.
+        # Pipelock IS a proxy; client.Do(req) is its core purpose. SSRF protection
+        # lives in the scanner pipeline, not the Go type system.
+        - G704 # SSRF via taint analysis
+        - G705 # XSS via taint analysis — CLI terminal output, not web
+        - G703 # Path traversal via taint analysis — paths are validated upstream
+    goconst:
+      # goconst v2.12 made the default (min-occurrences: 3, min-len: 3)
+      # much noisier without finding bugs. Raise both thresholds so the
+      # rule still surfaces egregious duplication of meaningfully-long
+      # strings — short tokens (install/remove/command/POST) and the
+      # prometheus namespace "pipelock" repeated across every metric file
+      # are routine API surfaces, not refactor opportunities. Truly
+      # repeated long strings (DLP pattern names, CIDR sentinels) still
+      # surface.
+      min-occurrences: 30
+      min-len: 12
+    revive:
+      rules:
+        - name: var-naming
+          disabled: true
+
+formatters:
+  enable:
+    - gofumpt
+
+issues:
+  max-issues-per-linter: 50
+  max-same-issues: 5

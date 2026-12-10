@@ -1,0 +1,909 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"context"
+	"encoding/base64"
+	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
+)
+
+type outboundInjectionContextKey struct{}
+
+// ScanResponseOutbound scans text the agent sends. Unlike inbound responses,
+// an outbound decoding limit refuses delivery even under warn-only policy.
+func (s *Scanner) ScanResponseOutbound(ctx context.Context, content string) ResponseScanResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.ScanResponse(context.WithValue(ctx, outboundInjectionContextKey{}, true), content)
+}
+
+const injectionDecodeLimitReason = "injection inspection incomplete: decoding limit reached"
+
+// Shared lines reduce retained bytes, not the amount of logical text passed
+// through decoders and matchers. Bound those deeper views independently.
+const outboundInjectionDecodeWorkBytes = 4 * maxDecodeTotalBytes
+
+// Sparse retention lowers memory cost, but materialization and fallback
+// matching still consume logical bytes. Limit the discounted inbound views
+// in addition to the existing retained-byte, depth and candidate limits.
+const inboundSparseInjectionDecodeBytes = 4 * maxDecodeTotalBytes
+
+// On-demand per-byte nesting derivation (for phase-1 ancestors, uncached maps
+// when the retained budget is full, and exact uncompressed rechecks) re-runs
+// decoder span attribution over parent text. Cap total derivation bytes per
+// walk so uncached or compressed lineages cannot multiply CPU past the decode
+// work bounds.
+const injectionNestingWorkBytes = 4 * maxDecodeTotalBytes
+
+// injectionHTMLTextLabel marks the one HTML extraction on a decode lineage.
+const injectionHTMLTextLabel = "html_text"
+
+// injectionDeepLegacyLabel marks an all-legacy decoded view admitted past
+// responseDecodeMaxDepth, which Engine 1's depth-capped pass did not inspect.
+const injectionDeepLegacyLabel = "decoded_view"
+
+type injectionDecodeView struct {
+	text, label string
+	// applied lists transforms already run on this lineage. HTML extraction
+	// is one tokenizer pass over a payload: running it again treats the
+	// extracted text as markup and never reaches a fixed point.
+	applied     string
+	depth       int
+	stepKind    injectionDecodeStepKind
+	sourceStart int
+	sourceEnd   int
+	spans       []injectionDecodeSpan
+	hasSpans    bool
+	proof       responseDeltaProof
+}
+
+// coveredByLegacyPass reports whether the historical depth-first pass already
+// inspected this view directly. Only all-legacy lineages within its depth cap
+// are covered; deeper admitted views must be inspected by the visitor.
+func (v injectionDecodeView) coveredByLegacyPass() bool {
+	return v.label == "" && v.depth <= responseDecodeMaxDepth
+}
+
+// scanAdditionalInjectionViews runs after the historical passes so their
+// findings, order and coordinates remain unchanged. Only new decoded views
+// are matched. A single transform of the scanned input, and one HTML
+// extraction of that transform, is admitted when the view itself fits.
+// Deeper copies share the retained-byte budget. Nesting uses the injection
+// depth cap.
+func (s *Scanner) scanAdditionalInjectionViews(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult) ResponseScanResult {
+	return s.scanAdditionalInjectionViewsWithProof(ctx, content, target, suppress, result, responseDeltaProof{})
+}
+
+func (s *Scanner) scanAdditionalInjectionViewsWithProof(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult, proof responseDeltaProof) ResponseScanResult {
+	return s.walkAdditionalInjectionViews(ctx, content, target, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof})
+}
+
+type injectionWalkOptions struct {
+	outboundWorkLimit    int
+	nestingWorkLimit     int
+	rootProof            responseDeltaProof
+	includeLegacyCovered bool
+	onNestingDerive      func(index, bytes int)
+}
+
+func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult, options injectionWalkOptions) (out ResponseScanResult) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
+	chainWindows := &responseChainWindowMemo{}
+	var buffers responseMatchingBuffers
+	var alternateDeltaParent *responseDeltaParent
+	alternateDeltaIndex := -1
+	var deltaParent *responseDeltaParent
+	deltaHead := -1
+	incomplete := false
+	defer func() {
+		// A cancellation or other scan error already decides the result; a
+		// decode limit reached before it must not replace that reason.
+		if !incomplete || out.ScanError != "" {
+			return
+		}
+		// A content finding already decides the verdict. The limit is partial
+		// evidence beside it, matching text DLP and reassembly: inbound warns,
+		// and outbound keeps the block instead of replacing it with a scan error.
+		if len(out.Matches)+len(out.WarnedMatches) > 0 {
+			if !outbound {
+				s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch()})
+			}
+			return
+		}
+		out.InspectionIncomplete = true
+		if outbound {
+			out.Clean = false
+			out.ScanError = injectionDecodeLimitReason
+		} else {
+			s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch()})
+		}
+	}()
+	var err error
+	incomplete, err = visitAdditionalInjectionViews(ctx, content, options, func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+		memo := newResponseMatchMemo(len(view.text))
+		if memo != nil {
+			memo.chainWindows = chainWindows
+			memo.buffers = &buffers
+		}
+		if memo != nil && aligned {
+			switch {
+			case alignment.index != head && alignment.base.proof.hasNegatives():
+				if alignment.index != alternateDeltaIndex {
+					alternateDeltaParent = newResponseDeltaParent(alignment.base)
+					alternateDeltaIndex = alignment.index
+				}
+				memo.deltaParent = alternateDeltaParent
+			case parent.proof.hasNegatives():
+				if deltaHead != head {
+					deltaHead = head
+					deltaParent = newResponseDeltaParent(parent)
+				}
+				memo.deltaParent = deltaParent
+			}
+		}
+		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true}, memo)
+		memo.releaseMatchingViews()
+		if memo != nil && checked.Clean && !checked.Failed() &&
+			len(checked.WarnedMatches)+len(checked.SuppressedMatches)+len(checked.ObservedCoreMatches) == 0 {
+			*proof = memo.deltaProof
+		}
+		if BlankViewAddsNoCoverage(view.text, checked) {
+			return true
+		}
+		// Coordinates belong to a decoded view, never to the original body. A
+		// strip caller must not rewrite the original using these offsets.
+		for i := range checked.Matches {
+			checked.Matches[i].span.ViewLabel = spanViewLabel(checked.Matches[i].span.ViewLabel, view.label)
+		}
+		checked.SuppressedMatches = append(result.SuppressedMatches, checked.SuppressedMatches...)
+		checked.ObservedCoreMatches = append(result.ObservedCoreMatches, checked.ObservedCoreMatches...)
+		checked.WarnedMatches = append(result.WarnedMatches, checked.WarnedMatches...)
+		checked.StegoDetected = result.StegoDetected
+		checked.StegoDensity = result.StegoDensity
+		result = checked
+		if !result.Clean || result.Failed() || len(result.WarnedMatches) > 0 {
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		result.Clean = false
+		result.ScanError = err.Error()
+	}
+	return result
+}
+
+// visitAdditionalInjectionViews owns queue admission and decode limits. The
+// visitor can stop after a finding and can record a negative matching proof.
+//
+// The walk has two phases. The first is the lineage-capped walk: a view is
+// decoded only while fewer than responseDecodeMaxDepth transforms produced
+// it, and storage and budgets are unchanged. Ordinary text often holds more
+// independent escape kinds than that, so a lineage can pass the cap with no
+// byte decoded twice. The second phase therefore takes the views the first
+// phase dropped at the lineage cap or the retained-byte budget, and admits
+// them and their descendants by byte nesting levels instead. It has its own
+// retained-byte allowance and shares every other limit. Because the first
+// phase is unchanged and finishes first, every view it inspects is still
+// inspected, and a walk the first phase completes is the whole walk.
+func visitAdditionalInjectionViews(ctx context.Context, content string, options injectionWalkOptions, visit func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool) (bool, error) {
+	w, err := runInjectionWalk(ctx, content, options, visit)
+	return w.incomplete, err
+}
+
+func runInjectionWalk(ctx context.Context, content string, options injectionWalkOptions, visit func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool) (injectionWalk, error) {
+	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
+	queue := newInjectionDecodeQueue(content, outbound)
+	queue.views[0].proof = options.rootProof
+	queue.onNestingDerive = options.onNestingDerive
+	w := injectionWalk{
+		queue:                &queue,
+		outbound:             outbound,
+		workLimit:            options.outboundWorkLimit,
+		nestingWorkLimit:     options.nestingWorkLimit,
+		includeLegacyCovered: options.includeLegacyCovered,
+		visit:                visit,
+	}
+	if stop, err := w.expand(ctx, 0, false); stop || err != nil {
+		w.incomplete = w.incomplete || w.pending > 0
+		return w, err
+	}
+	extended := len(queue.views)
+	deferred := w.deferred
+	w.deferred, w.extended = nil, true
+	for i, d := range deferred {
+		if err := ctx.Err(); err != nil {
+			w.incomplete = true
+			return w, err
+		}
+		if stopped, restPending := w.expandParent(d.head, true); stopped {
+			w.incomplete = w.incomplete || restPending
+			for _, rest := range deferred[i+1:] {
+				w.incomplete = w.incomplete || rest.pending
+			}
+			return w, ctx.Err()
+		}
+	}
+	if stop, err := w.expand(ctx, extended, true); stop || err != nil {
+		return w, err
+	}
+	return w, ctx.Err()
+}
+
+type injectionWalk struct {
+	queue                *injectionDecodeQueue
+	outbound             bool
+	workLimit            int
+	nestingWorkLimit     int
+	includeLegacyCovered bool
+	visit                func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool
+	// used is the lineage-capped phase's retained-byte charge. extendedUsed
+	// is the second phase's own allowance. Both phases share expanded,
+	// sparseExpanded, nestingWork and the candidate count.
+	used, extendedUsed, expanded, sparseExpanded, nestingWork int
+	extended                                                  bool
+	incomplete                                                bool
+	// deferred holds unique parent head indices whose children the first phase
+	// dropped at the lineage cap or the retained-byte budget. Storing indices
+	// rather than decoded view strings keeps deferred memory bounded while
+	// phase 2 re-expands each parent once. pending counts reported drops so an
+	// early stop in phase 1 preserves incompleteness.
+	deferred []injectionDeferredHead
+	pending  int
+	// nestCached lists queue indices whose non-zero nesting maps are currently
+	// charged to extendedUsed (oldest first), and nestCacheBytes is their exact
+	// retained byte sum. Cached maps have strictly lower priority than view
+	// admission and are evicted on demand if a phase-2 view needs their space.
+	nestCached     []int
+	nestCacheBytes int
+}
+
+func (w *injectionWalk) nestingLimit() int {
+	limit := w.nestingWorkLimit
+	if limit <= 0 {
+		limit = injectionNestingWorkBytes
+	}
+	if w.outbound && w.workLimit > 0 && w.workLimit < limit {
+		return w.workLimit
+	}
+	return limit
+}
+
+type injectionDeferredHead struct {
+	head    int
+	pending bool
+}
+
+func viewReported(view injectionDecodeView) bool {
+	// A leftover shorter than an encoded segment cannot hold a phrase.
+	// The same floor is minSegmentDecodeLen.
+	return view.label != "" || len(view.text) >= minSegmentDecodeLen
+}
+
+// expand decodes heads from start onward. It reports stop when the visitor
+// ended the walk.
+func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (bool, error) {
+	for head := start; head < len(w.queue.views); head++ {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if stopped, remainingPending := w.expandParent(head, extended); stopped {
+			if extended {
+				w.incomplete = w.incomplete || remainingPending
+			}
+			return true, ctx.Err()
+		}
+	}
+	return false, nil
+}
+
+type injectionParentNesting struct {
+	nesting        injectionNesting
+	pending        []derivedInjectionNesting
+	ready          bool
+	exhausted      bool
+	exact          injectionNesting
+	exactReady     bool
+	exactExhausted bool
+}
+
+// cacheNesting retains a compacted nesting map on q.views[index] only when it
+// fits within the remaining phase-2 allowance after view admission.
+func (w *injectionWalk) cacheNesting(index int, nesting injectionNesting) {
+	stored := &w.queue.views[index]
+	if stored.nestReady {
+		return
+	}
+	nesting.compact()
+	nestCost := nesting.retainedBytes()
+	if nestCost == 0 {
+		stored.nesting, stored.nestReady = nesting, true
+		return
+	}
+	if !w.extended || nestCost > maxDecodeTotalBytes-w.extendedUsed {
+		return
+	}
+	stored.nesting, stored.nestReady = nesting, true
+	w.extendedUsed += nestCost
+	w.nestCacheBytes += nestCost
+	w.nestCached = append(w.nestCached, index)
+}
+
+func (w *injectionWalk) cachePendingNesting(parentNest *injectionParentNesting) {
+	if len(parentNest.pending) == 0 {
+		return
+	}
+	// Cache deepest ancestors first (starting at the expanded parent head) so
+	// future lookups stop as close to the frontier as possible.
+	for i := len(parentNest.pending) - 1; i >= 0; i-- {
+		entry := parentNest.pending[i]
+		w.cacheNesting(entry.index, entry.nesting)
+	}
+	parentNest.pending = nil
+}
+
+// reclaimNestingCache evicts previously cached nesting maps (oldest first)
+// until needed bytes fit within the phase-2 retained allowance.
+func (w *injectionWalk) reclaimNestingCache(needed int) {
+	for w.extendedUsed+needed > maxDecodeTotalBytes && len(w.nestCached) > 0 {
+		idx := w.nestCached[0]
+		w.nestCached = w.nestCached[1:]
+		stored := &w.queue.views[idx]
+		if !stored.nestReady {
+			continue
+		}
+		freed := stored.nesting.retainedBytes()
+		stored.nesting = injectionNesting{}
+		stored.nestReady = false
+		w.extendedUsed -= freed
+		w.nestCacheBytes -= freed
+	}
+	if len(w.nestCached) == 0 {
+		w.nestCached = nil
+	}
+}
+
+// expandParent decodes one parent head once and admits each produced child.
+// When the visitor stops early, remainingPending reports whether any later
+// non-duplicate child would have counted as incomplete.
+func (w *injectionWalk) expandParent(head int, extended bool) (stopped, remainingPending bool) {
+	parent := w.queue.decodeView(head)
+	if len(parent.text) > maxDecodeTotalBytes {
+		// The caller already scanned this text. A larger plain payload is
+		// not a decoding limit; only a transform we will not open is.
+		if additionalInjectionTransformApplies(parent.text) || normalize.ContainsTags(parent.text) || hasTextEncoding(parent.text) {
+			w.incomplete = true
+		}
+		return false, false
+	}
+	// A lineage within the cap needs no byte levels: no byte can be
+	// deeper than its lineage.
+	nested := extended && parent.depth >= responseDecodeMaxDepth
+	// Defer span generation to budgeted child nesting derivation so duplicate
+	// or over-budget children do no uncharged span work and multi-pass decoders
+	// charge every round against the walk's nesting-work cap.
+	// The walk owns cancellation checks at its existing queue boundaries.
+	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
+		applied: parent.applied, additionalInjection: true, recoverQP: true,
+	})
+	w.incomplete = w.incomplete || outcome.Truncated
+	var parentNest injectionParentNesting
+	for i, view := range views {
+		if !w.admit(head, parent, nested, &parentNest, view) {
+			for _, rest := range views[i+1:] {
+				if !viewReported(rest) {
+					continue
+				}
+				if _, dup := w.queue.lookup(rest.text); !dup {
+					return true, true
+				}
+			}
+			return true, false
+		}
+	}
+	return false, false
+}
+
+// drop records a view that was not inspected. In the first phase, a view
+// dropped at the lineage cap or the retained-byte budget records its parent
+// head index so phase 2 can re-expand it once without retaining view strings.
+func (w *injectionWalk) drop(head int, deferrable, reported bool) {
+	if deferrable && !w.extended {
+		if last := len(w.deferred) - 1; last >= 0 && w.deferred[last].head == head {
+			w.deferred[last].pending = w.deferred[last].pending || reported
+		} else {
+			w.deferred = append(w.deferred, injectionDeferredHead{head: head, pending: reported})
+		}
+		if reported {
+			w.pending++
+		}
+		return
+	}
+	w.incomplete = w.incomplete || reported
+}
+
+func (w *injectionWalk) deriveChildNesting(head int, parentText string, parentNesting injectionNesting, view *injectionDecodeView, compress bool) (injectionNesting, bool) {
+	stepCost := nestingStepWorkBytesFor(view.stepKind, len(parentText), len(view.text))
+	budget := w.queue.stepBudget(head, &w.nestingWork, w.nestingLimit())
+	if !budget.charge(stepCost) {
+		return injectionNesting{}, false
+	}
+	return deriveInjectionNestingForViewWithBudget(parentText, parentNesting, view, compress, budget)
+}
+
+// admit adds one decoded view and visits it. It reports false when the
+// visitor ended the walk.
+func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool, parentNest *injectionParentNesting, view injectionDecodeView) bool {
+	queue := w.queue
+	digest, duplicate := queue.lookup(view.text)
+	if duplicate {
+		return true
+	}
+	reported := viewReported(view)
+	// One transform of the scanned input, and HTML extraction of that
+	// transform, must not push each other out of the retained-byte
+	// budget. Charging them did: tag stripping was dropped on a page
+	// still inside the response cap, including after entity decoding.
+	htmlOfDecoded := view.label == injectionHTMLTextLabel && parent.depth == 1 && !strings.Contains(parent.applied, injectionHTMLTextLabel)
+	charge := parent.depth > 0 && !htmlOfDecoded
+	if len(queue.views) >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes ||
+		(w.outbound && charge && len(view.text) > w.workLimit-w.expanded) {
+		w.drop(head, false, reported)
+		return true
+	}
+	used := &w.used
+	if w.extended {
+		used = &w.extendedUsed
+	}
+	level := parent.depth + 1
+	var nesting injectionNesting
+	if nested {
+		if !parentNest.ready {
+			if parentNest.exhausted {
+				w.drop(head, false, reported)
+				return true
+			}
+			derived, pending, ok := queue.nesting(head, &w.nestingWork, w.nestingLimit())
+			if !ok {
+				parentNest.exhausted = true
+				w.drop(head, false, reported)
+				return true
+			}
+			parentNest.nesting = derived
+			parentNest.pending = pending
+			parentNest.ready = true
+		}
+		var ok bool
+		nesting, ok = w.deriveChildNesting(head, parent.text, parentNest.nesting, &view, true)
+		if !ok {
+			w.drop(head, false, reported)
+			return true
+		}
+		level = nesting.level
+		if level > responseDecodeMaxDepth && parentNest.nesting.compressed {
+			if !parentNest.exactReady {
+				if parentNest.exactExhausted {
+					w.drop(head, false, reported)
+					return true
+				}
+				exactParent, ok := queue.exactNesting(head, &w.nestingWork, w.nestingLimit())
+				if !ok {
+					parentNest.exactExhausted = true
+					w.drop(head, false, reported)
+					return true
+				}
+				parentNest.exact = exactParent
+				parentNest.exactReady = true
+			}
+			exact, ok := w.deriveChildNesting(head, parent.text, parentNest.exact, &view, false)
+			if !ok {
+				w.drop(head, false, reported)
+				return true
+			}
+			level = exact.level
+			if level <= responseDecodeMaxDepth {
+				if len(exact.runs) == 0 {
+					nesting = exact
+				} else {
+					nesting = finishInjectionNesting(exact.runs, len(view.text))
+				}
+			}
+		}
+	}
+	if level > responseDecodeMaxDepth {
+		w.drop(head, true, reported)
+		return true
+	}
+	remaining := maxDecodeTotalBytes
+	if charge {
+		remaining -= *used
+	}
+	budget := remaining
+	if w.extended && charge {
+		budget += w.nestCacheBytes
+	}
+	lineCount, cost, useLines := queue.lineCost(view.text, budget, !charge)
+	sparse := charge && len(view.text) <= inboundSparseInjectionDecodeBytes-w.sparseExpanded
+	// In the second phase, a legacy transform of the whole view, such as
+	// quoted-printable decoding, aligns and packs like a labeled one. A
+	// decoded payload is new text, and its alignment fails on the length
+	// check.
+	aligned := (view.label != "" || w.extended) && len(view.text) >= responseMemoMinBytes && (cost <= budget || sparse)
+	var alignment injectionDecodeAlignment
+	var stored storedInjectionView
+	useSparse := false
+	if aligned {
+		alignment = queue.align(head, parent, view)
+		if sparse {
+			if packed, sparseCost := alignment.prepare(view.text, budget); sparseCost != 0 && sparseCost < cost {
+				stored, cost, useLines, useSparse = packed, sparseCost, false, true
+			}
+		}
+	}
+	if cost > budget {
+		w.drop(head, true, reported)
+		return true
+	}
+	if w.extended && charge && cost > remaining {
+		w.reclaimNestingCache(cost)
+	}
+	switch {
+	case useSparse:
+		w.sparseExpanded += len(view.text)
+	case useLines:
+		stored = queue.storeLines(view.text, lineCount)
+	default:
+		stored = storedInjectionView{size: len(view.text)}
+	}
+	if aligned && view.label != "" {
+		if _, exists := queue.first[view.label]; !exists {
+			queue.first[view.label] = len(queue.views)
+		}
+	}
+	if !aligned && view.label == "" && len(view.text) >= responseMemoMinBytes {
+		// A first-phase legacy view keeps its flat storage and charge. The
+		// matcher can still skip unchanged bytes against a proven parent.
+		alignment, aligned = queue.align(head, parent, view), true
+	}
+	view.depth = parent.depth + 1
+	if view.label == "" {
+		// A legacy payload is new text. Transforms run again; the
+		// inherited label is provenance for the coordinates only.
+		view.applied = ""
+		view.label = parent.label
+		if view.label == "" && view.depth > responseDecodeMaxDepth {
+			view.label = injectionDeepLegacyLabel
+		}
+	} else {
+		view.applied = spanViewLabel(view.label, parent.applied)
+		view.label = spanViewLabel(view.label, parent.label)
+	}
+	stored.lineage = head
+	queue.add(stored, view, digest)
+	if charge {
+		*used += cost
+		w.expanded += len(view.text)
+	}
+	if nested {
+		w.cachePendingNesting(parentNest)
+		w.cacheNesting(len(queue.views)-1, nesting)
+	}
+	return w.deliver(head, parent, view, alignment, aligned, &queue.views[len(queue.views)-1].proof)
+}
+
+// deliver passes an admitted view to the visitor. Views already covered by
+// Engine 1's depth-capped legacy pass are skipped unless the caller explicitly
+// asked to observe the full queue. Any other admitted view must carry a
+// non-empty provenance label; if not, mark the walk incomplete so no caller
+// can silently drop an uninspected view.
+func (w *injectionWalk) deliver(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+	if !w.includeLegacyCovered {
+		if view.coveredByLegacyPass() {
+			return true
+		}
+		if view.label == "" {
+			w.incomplete = true
+			return true
+		}
+	}
+	return w.visit(head, parent, view, alignment, aligned, proof)
+}
+
+func hasAdditionalInjectionEncoding(text string) bool {
+	return strings.ContainsAny(text, "&%<+") || strings.Contains(text, `\u`)
+}
+
+// additionalInjectionTransformApplies reports whether one of the existing
+// injection decoders would change text. Punctuation alone does not: "C++",
+// "a < b", "R&D" and "100%" contain the admission characters and decode to
+// themselves. The checks stay on the original bytes so an oversize payload
+// is not copied just to learn that.
+func additionalInjectionTransformApplies(text string) bool {
+	return jsonUnicodeEscapeApplies(text) || utf7ShiftApplies(text) || htmlEntityApplies(text) || percentEncodingApplies(text) || htmlMarkupApplies(text)
+}
+
+func jsonUnicodeEscapeApplies(text string) bool {
+	for i := 0; i+6 <= len(text); i++ {
+		if text[i] != '\\' || text[i+1] != 'u' {
+			continue
+		}
+		if hexDigits(text[i+2:i+6]) == 4 {
+			return true
+		}
+	}
+	return false
+}
+
+func hexDigits(text string) int {
+	for i := range len(text) {
+		c := text[i]
+		digit := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !digit {
+			return i
+		}
+	}
+	return len(text)
+}
+
+func utf7ShiftApplies(text string) bool {
+	if !strings.Contains(text, "+") {
+		return false
+	}
+	for i := 0; i < len(text); {
+		if text[i] != '+' {
+			next := strings.IndexByte(text[i:], '+')
+			if next < 0 {
+				return false
+			}
+			i += next
+		}
+		_, consumed, ok := utf7ShiftAt(text[i:])
+		if ok {
+			return true
+		}
+		if consumed < 1 {
+			return false
+		}
+		i += consumed
+	}
+	return false
+}
+
+func htmlEntityApplies(text string) bool {
+	start := 0
+	for {
+		rel := strings.IndexByte(text[start:], '&')
+		if rel < 0 {
+			return false
+		}
+		i := start + rel
+		end := i + 1
+		limit := min(len(text), i+64)
+		for end < limit && text[end] != '&' {
+			end++
+			if text[end-1] == ';' {
+				break
+			}
+		}
+		decoded, _ := decodeHTMLEntitiesChecked(text[i:end])
+		if decoded != text[i:end] {
+			return true
+		}
+		start = i + 1
+	}
+}
+
+func percentEncodingApplies(text string) bool {
+	if !strings.Contains(text, "%") {
+		return false
+	}
+	plus := false
+	for i := 0; i < len(text); i++ {
+		if text[i] == '+' {
+			plus = true
+		}
+		if text[i] == '%' && i+2 < len(text) && hexDigits(text[i+1:i+3]) == 2 {
+			return true
+		}
+	}
+	// Form decoding maps '+' to a space only on a value that also contains '%'.
+	return plus
+}
+
+func htmlMarkupApplies(text string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] != '<' || i+1 >= len(text) {
+			continue
+		}
+		switch text[i+1] {
+		case '/':
+			if i+2 < len(text) && asciiLetter(text[i+2]) {
+				return true
+			}
+		case '!', '?':
+			return true
+		default:
+			if asciiLetter(text[i+1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func asciiLetter(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func additionalInjectionViews(text, applied string) ([]injectionDecodeView, bool) {
+	return additionalInjectionViewsWithSpans(text, applied, false)
+}
+
+func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]injectionDecodeView, bool) {
+	var views []injectionDecodeView
+	complete := true
+	if !hasAdditionalInjectionEncoding(text) && !strings.Contains(text, "<") {
+		return nil, true
+	}
+	if withSpans {
+		if decoded, spans := decodeJSONUnicodeEscapesWithSpans(text); decoded != text {
+			views = append(views, injectionDecodeView{
+				text: decoded, label: "json_unicode_decoded",
+				stepKind: injectionStepJSONUnicode, spans: spans, hasSpans: true,
+			})
+		}
+	} else if decoded := normalize.DecodeJSONUnicodeEscapes(text); decoded != text {
+		views = append(views, injectionDecodeView{
+			text: decoded, label: "json_unicode_decoded",
+			stepKind: injectionStepJSONUnicode,
+		})
+	}
+	if decoded, spans := injectionUTF7ViewWithSpans(text, withSpans); decoded != text {
+		views = append(views, injectionDecodeView{
+			text: decoded, label: "utf7_shifted_decoded",
+			stepKind: injectionStepUTF7, spans: spans, hasSpans: withSpans,
+		})
+	}
+	if strings.Contains(text, "&") {
+		var decoded string
+		var spans []injectionDecodeSpan
+		var converged bool
+		if withSpans {
+			decoded, spans, converged = decodeHTMLEntitiesWithSpans(text)
+		} else {
+			decoded, converged = decodeHTMLEntitiesChecked(text)
+		}
+		complete = complete && converged
+		if decoded != text {
+			views = append(views, injectionDecodeView{
+				text: decoded, label: "html_entity_decoded",
+				stepKind: injectionStepHTMLEntity, spans: spans, hasSpans: withSpans,
+			})
+		}
+	}
+	if strings.Contains(text, "%") {
+		if withSpans {
+			form, formSpans := iterativeDecodeWithSpans(text, true)
+			if form != text {
+				views = append(views, injectionDecodeView{
+					text: form, label: "url_decoded",
+					stepKind: injectionStepURLForm, spans: formSpans, hasSpans: true,
+				})
+				complete = complete && normalize.QueryUnescapePartial(form) == form
+			}
+			percent, percentSpans := iterativeDecodeWithSpans(text, false)
+			if percent != text && percent != form {
+				views = append(views, injectionDecodeView{
+					text: percent, label: "percent_decoded",
+					stepKind: injectionStepPercent, spans: percentSpans, hasSpans: true,
+				})
+				complete = complete && normalize.PercentUnescapePartial(percent) == percent
+			}
+		} else {
+			form, percent := urlComponentDecodes(text)
+			if form != "" {
+				views = append(views, injectionDecodeView{
+					text: form, label: "url_decoded",
+					stepKind: injectionStepURLForm,
+				})
+				complete = complete && normalize.QueryUnescapePartial(form) == form
+			}
+			if percent != "" {
+				views = append(views, injectionDecodeView{
+					text: percent, label: "percent_decoded",
+					stepKind: injectionStepPercent,
+				})
+				complete = complete && normalize.PercentUnescapePartial(percent) == percent
+			}
+		}
+	}
+	// One extraction per lineage. A second pass parses the extracted text as
+	// markup, so ordinary "<" and "+" keep producing new views until the depth cap.
+	if strings.Contains(text, "<") && !strings.Contains(applied, injectionHTMLTextLabel) {
+		decoded, spans, spansOK := injectionHTMLTextWithSpans(text, withSpans)
+		if decoded != text {
+			views = append(views, injectionDecodeView{
+				text: decoded, label: injectionHTMLTextLabel,
+				stepKind: injectionStepHTMLText, spans: spans, hasSpans: withSpans && spansOK,
+			})
+		}
+	}
+	return views, complete
+}
+
+// injectionHTMLText uses the same HTML parser's text-node semantics as fetch
+// extraction: tags and comments disappear, adjacent text nodes concatenate,
+// and character references decode. script, style and noscript text is omitted,
+// matching the element names fetch conceals. template and textarea stay.
+// The raw view is always scanned first.
+func injectionHTMLText(text string) string {
+	decoded, _, _ := injectionHTMLTextWithSpans(text, false)
+	return decoded
+}
+
+func injectionHTMLConcealedElement(name []byte) bool {
+	switch string(name) {
+	case "script", "style", "noscript":
+		return true
+	default:
+		return false
+	}
+}
+
+// injectionUTF7View reuses DLP's RFC 4648 decoder for the RFC 2152 shifted
+// sequence. The existing UTF-16 body decoder receives an explicit big-endian BOM so it
+// cannot infer little-endian ASCII from non-ASCII UTF-7 code units.
+func injectionUTF7View(text string) string {
+	decoded, _ := injectionUTF7ViewWithSpans(text, false)
+	return decoded
+}
+
+// utf7ShiftAt parses one RFC 2152 shifted sequence at the start of rest.
+// rest must begin with '+'. A shift that does not decode to UTF-16 reports
+// the bytes consumed and ok false, so the caller keeps them literal.
+func utf7ShiftAt(rest string) (decoded string, consumed int, ok bool) {
+	// RFC 2152 ends a shifted sequence at a non-base64 byte or EOF.
+	// Only an explicit '-' terminator is consumed; other bytes stay literal.
+	end := 1
+	for end < len(rest) {
+		c := rest[end]
+		base64Byte := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+		if !base64Byte {
+			break
+		}
+		end++
+	}
+	consumed = end
+	if end < len(rest) && rest[end] == '-' {
+		consumed++
+	}
+	encoded := rest[1:end]
+	if encoded == "" {
+		return "", consumed, false
+	}
+	buffer := make([]byte, base64.RawStdEncoding.DecodedLen(len(encoded)))
+	parts := decodeBase64PaddingVariants(encoded, base64.StdEncoding, base64.RawStdEncoding, buffer, 0)
+	value := parts[0]
+	if value == "" {
+		value = parts[1]
+	}
+	if value == "" || len(value)%2 != 0 {
+		return "", consumed, false
+	}
+	// The existing UTF-16 body decoder receives an explicit big-endian BOM so it
+	// cannot infer little-endian ASCII from non-ASCII UTF-7 code units.
+	utf16, decodedOK, _ := decodeLikelyUTF16ResponseBody(context.Background(), append([]byte{0xfe, 0xff}, []byte(value)...))
+	if !decodedOK {
+		return "", consumed, false
+	}
+	return utf16, consumed, true
+}

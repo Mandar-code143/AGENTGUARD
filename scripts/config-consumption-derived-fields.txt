@@ -1,0 +1,7 @@
+# YAMLField RuntimeField
+# Source fields listed here are decoded or normalized once during validation.
+# The consumption gate verifies that validation reads the source and production
+# code outside internal/config consumes the derived field.
+PostureSignerKey PostureSignerPublicKey # decoded Ed25519 trust anchor; runtime must not reopen the configured path
+KeywordWindow CompileKeywords # compiled with Keywords into a DLPKeywordMatcher; the scanner consumes the window through CompileKeywords and Matches
+ConnectPorts ConnectPortAllowed # validated and sorted in internal/config; handleConnect consumes it through ForwardProxy.ConnectPortAllowed

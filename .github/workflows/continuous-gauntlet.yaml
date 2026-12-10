@@ -1,0 +1,422 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Pipelock Gauntlet
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * *'
+
+concurrency:
+  group: pipelock-gauntlet-candidate
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Agent Egress Bench release v1.1.0, which carries corpus v2.14.0 along with
+  # promoted-record schema v4 and the source-baseline-origin argument the site
+  # promotion supplies.
+  # The checkout pins the commit so the run is reproducible even if a tag moves,
+  # and the verification step below resolves the tag and fails when the two
+  # disagree, so the release label is checked rather than merely asserted here.
+  AEB_REF: 79a51f084fc4f4cd5254e4ec15a273c556c280d5
+  AEB_RELEASE_TAG: v1.1.0
+
+jobs:
+  candidate:
+    name: Released Pipelock candidate
+    # Keep the benchmark environment fixed alongside the Go patch below.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35 # Keep synchronized with JOB_TIMEOUT_MINUTES below.
+    env:
+      JOB_TIMEOUT_MINUTES: "35"
+    steps:
+      - name: Record job budget start
+        shell: bash
+        run: |
+          {
+            echo "JOB_STARTED_EPOCH=$(date +%s)"
+            echo "AEB_ROOT=$GITHUB_WORKSPACE/_agent-egress-bench"
+            echo "GAUNTLET_ARTIFACT_DIR=$RUNNER_TEMP/pipelock-gauntlet-candidate"
+            echo "PIPELOCK_RELEASE_PIN=$GITHUB_WORKSPACE/benchmark/gauntlet-release.env"
+            echo "PIPELOCK_GAUNTLET_BASELINE=$GITHUB_WORKSPACE/benchmark/gauntlet-baseline.json"
+            echo "PIPELOCK_GAUNTLET_ACCEPTANCE=$GITHUB_WORKSPACE/benchmark/gauntlet-acceptance.json"
+          } >> "$GITHUB_ENV"
+
+      - name: Check out Pipelock release policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check out pinned Agent Egress Bench
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pipelab-org/agent-egress-bench
+          ref: ${{ env.AEB_REF }}
+          path: _agent-egress-bench
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Name the benchmark origin the runner treats as canonical
+        # The pinned runner accepts only its original repository URL as the
+        # canonical corpus origin and fetches tags from that URL itself. The
+        # repository moved to pipelab-org, and GitHub redirects the original URL
+        # there. Point origin at the original URL only after proving both URLs
+        # serve the same pinned release, so a stale redirect fails here instead
+        # of measuring a different corpus. Each lookup is bounded so a stalled
+        # transfer leaves time for the diagnostics steps.
+        shell: bash
+        run: |
+          set -euo pipefail
+          canonical_url="https://github.com/luckyPipewrench/agent-egress-bench.git"
+          checkout_url="https://github.com/pipelab-org/agent-egress-bench.git"
+          tag_ref="refs/tags/${AEB_RELEASE_TAG}"
+          # ls-remote matches patterns from the tail, so select the exact ref.
+          canonical_tag="$(timeout 60 git ls-remote "$canonical_url" "$tag_ref" | awk -v ref="$tag_ref" '$2 == ref { print $1 }')"
+          checkout_tag="$(timeout 60 git ls-remote "$checkout_url" "$tag_ref" | awk -v ref="$tag_ref" '$2 == ref { print $1 }')"
+          local_tag="$(git -C "$AEB_ROOT" rev-parse "$tag_ref")"
+          if [[ -z "$canonical_tag" || "$canonical_tag" != "$checkout_tag" || "$canonical_tag" != "$local_tag" ]]; then
+            echo "::error title=Benchmark tag mismatch::$tag_ref canonical=${canonical_tag:-missing} checkout=${checkout_tag:-missing} local=$local_tag"
+            exit 1
+          fi
+          git -C "$AEB_ROOT" remote set-url origin "$canonical_url"
+          test "$(git -C "$AEB_ROOT" remote get-url origin)" = "$canonical_url"
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: "1.26.11"
+
+      - name: Verify Go version
+        # This job builds the candidate binary the published score is measured
+        # against, so a silently different stdlib would change the result it
+        # reports. Every other exact-pinned job asserts the resolved toolchain;
+        # this one did not until the pin-contract guard demanded it.
+        shell: bash
+        run: |
+          got="$(go env GOVERSION)"
+          echo "GOVERSION=$got"
+          test "$got" = "go1.26.11"
+
+      - name: Verify immutable inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C "$AEB_ROOT" rev-parse HEAD)" = "$AEB_REF"
+          # Bind the release label to the pinned commit. Without this the tag in
+          # AEB_RELEASE_TAG is a comment: it can name any release, or a release
+          # that never existed, and nothing fails.
+          test "$(git -C "$AEB_ROOT" rev-parse "refs/tags/$AEB_RELEASE_TAG^{commit}")" = "$AEB_REF"
+          for policy in "$PIPELOCK_RELEASE_PIN" "$PIPELOCK_GAUNTLET_BASELINE" "$PIPELOCK_GAUNTLET_ACCEPTANCE"; do
+            test ! -L "$policy"
+            test -f "$policy"
+          done
+
+      - name: Run portable canonical benchmark
+        id: portable_runner
+        shell: bash
+        env:
+          # The runner looks up the pinned release through the GitHub API.
+          # Without a token that lookup shares the hosted runner's anonymous
+          # rate limit and fails with 403. The runner reads the token once,
+          # unsets it before anything else runs, and deletes its header file
+          # after the lookup, so the benchmarked binary never sees it. The
+          # job grants contents: read only, so the token cannot write.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          job_deadline=$((JOB_STARTED_EPOCH + JOB_TIMEOUT_MINUTES * 60))
+          # The entrypoint refuses an output directory that already exists, so
+          # stderr is captured outside it and copied in after the run. The tee
+          # keeps the log live while the benchmark is still running.
+          stderr_capture="$(mktemp "${RUNNER_TEMP:-/tmp}/entrypoint-stderr.XXXXXX")"
+          {
+            set +e
+            (
+              cd "$AEB_ROOT" || exit $?
+              ./scripts/run-pipelock-gauntlet.sh \
+                --release-pin "$PIPELOCK_RELEASE_PIN" \
+                --output-dir "$GAUNTLET_ARTIFACT_DIR" \
+                --deadline-epoch "$job_deadline" \
+                --reserve-seconds $((6 * 60)) \
+                --benchmark-timeout-seconds $((24 * 60))
+            ) 2>&1 1>&3 | tee "$stderr_capture" >&2
+            pipeline_status=("${PIPESTATUS[@]}")
+            set -e
+          } 3>&1
+          entrypoint_exit="${pipeline_status[0]}"
+          capture_exit="${pipeline_status[1]}"
+          mkdir -p "$GAUNTLET_ARTIFACT_DIR"
+          cp "$stderr_capture" "$GAUNTLET_ARTIFACT_DIR/entrypoint.stderr"
+          printf '%s\n' "$entrypoint_exit" > "$GAUNTLET_ARTIFACT_DIR/entrypoint-exit.txt"
+          if (( entrypoint_exit != 0 )); then
+            exit "$entrypoint_exit"
+          fi
+          exit "$capture_exit"
+
+      - name: Finalize GitHub provenance artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_json="$GAUNTLET_ARTIFACT_DIR/continuous-gauntlet-pipelock.json"
+          python3 "$AEB_ROOT/scripts/build_gauntlet_provenance.py" finalize \
+            --repo-root "$AEB_ROOT" \
+            --bundle "$GAUNTLET_ARTIFACT_DIR/run-bundle.json" \
+            --artifact-id "github-actions:${GITHUB_REPOSITORY}:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
+            --canonical-url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" \
+            --output "$artifact_json"
+          {
+            echo "ARTIFACT_JSON=$artifact_json"
+            echo "DECISION_PATH=$GAUNTLET_ARTIFACT_DIR/promotion-decision.json"
+          } >> "$GITHUB_ENV"
+
+      - name: Validate generated provenance artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${ARTIFACT_JSON:-}" || { echo "provenance artifact path was not published by the finalizer"; exit 1; }
+          test -f "$ARTIFACT_JSON" || { echo "provenance artifact missing at $ARTIFACT_JSON"; exit 1; }
+          python3 "$AEB_ROOT/scripts/validate_gauntlet_scope.py" "$ARTIFACT_JSON"
+
+      - name: Evaluate candidate without publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$AEB_ROOT/scripts/evaluate_gauntlet_candidate.py" evaluate \
+            --candidate "$ARTIFACT_JSON" \
+            --baseline "$PIPELOCK_GAUNTLET_BASELINE" \
+            --evidence "raw_summary=$GAUNTLET_ARTIFACT_DIR/raw-summary.json" \
+            --evidence "results=$GAUNTLET_ARTIFACT_DIR/results.jsonl" \
+            --evidence "runner_stderr=$GAUNTLET_ARTIFACT_DIR/runner.stderr" \
+            --evidence "command=$GAUNTLET_ARTIFACT_DIR/command.txt" \
+            --evidence "stats=$GAUNTLET_ARTIFACT_DIR/make-stats.txt" \
+            --evidence "case_index=$GAUNTLET_ARTIFACT_DIR/case-index.json" \
+            --evidence "entrypoint_command=$GAUNTLET_ARTIFACT_DIR/entrypoint-command.txt" \
+            --evidence "run_metadata=$GAUNTLET_ARTIFACT_DIR/run-metadata.json" \
+            --evidence "pipelock_release=$GAUNTLET_ARTIFACT_DIR/pipelock-release.json" \
+            --evidence "release_checksums=$GAUNTLET_ARTIFACT_DIR/checksums.txt" \
+            --evidence "pipelock_version_output=$GAUNTLET_ARTIFACT_DIR/pipelock-version.txt" \
+            --evidence "corpus_manifest=$GAUNTLET_ARTIFACT_DIR/corpus-manifest.txt" \
+            --evidence "tool_profile=$GAUNTLET_ARTIFACT_DIR/tool-profile.json" \
+            --evidence "capability_registry=$GAUNTLET_ARTIFACT_DIR/capability-registry.json" \
+            --evidence "receipt_profile=$GAUNTLET_ARTIFACT_DIR/receipt-profile.json" \
+            --evidence "execution_decision=$GAUNTLET_ARTIFACT_DIR/execution-decision.json" \
+            --evidence "run_bundle=$GAUNTLET_ARTIFACT_DIR/run-bundle.json" \
+            --decision "$DECISION_PATH"
+
+      # Earlier failures skip the normal evaluator. Still emit a blocked,
+      # machine-readable decision before upload instead of losing the evidence.
+      - name: Ensure fail-closed decision exists
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate_path="$GAUNTLET_ARTIFACT_DIR/continuous-gauntlet-pipelock.json"
+          decision_path="$GAUNTLET_ARTIFACT_DIR/promotion-decision.json"
+          mkdir -p "$GAUNTLET_ARTIFACT_DIR"
+          fallback_failure="pinned benchmark evaluator unavailable after an earlier workflow failure"
+          if [[ ! -f "$decision_path" ]]; then
+            if [[ -f "$AEB_ROOT/scripts/evaluate_gauntlet_candidate.py" ]]; then
+              evaluation_exit=0
+              python3 "$AEB_ROOT/scripts/evaluate_gauntlet_candidate.py" evaluate \
+                --candidate "$candidate_path" \
+                --baseline "$PIPELOCK_GAUNTLET_BASELINE" \
+                --evidence "raw_summary=$GAUNTLET_ARTIFACT_DIR/raw-summary.json" \
+                --evidence "results=$GAUNTLET_ARTIFACT_DIR/results.jsonl" \
+                --evidence "runner_stderr=$GAUNTLET_ARTIFACT_DIR/runner.stderr" \
+                --evidence "command=$GAUNTLET_ARTIFACT_DIR/command.txt" \
+                --evidence "stats=$GAUNTLET_ARTIFACT_DIR/make-stats.txt" \
+                --evidence "case_index=$GAUNTLET_ARTIFACT_DIR/case-index.json" \
+                --evidence "entrypoint_command=$GAUNTLET_ARTIFACT_DIR/entrypoint-command.txt" \
+                --evidence "run_metadata=$GAUNTLET_ARTIFACT_DIR/run-metadata.json" \
+                --evidence "pipelock_release=$GAUNTLET_ARTIFACT_DIR/pipelock-release.json" \
+                --evidence "release_checksums=$GAUNTLET_ARTIFACT_DIR/checksums.txt" \
+                --evidence "pipelock_version_output=$GAUNTLET_ARTIFACT_DIR/pipelock-version.txt" \
+                --evidence "corpus_manifest=$GAUNTLET_ARTIFACT_DIR/corpus-manifest.txt" \
+                --evidence "tool_profile=$GAUNTLET_ARTIFACT_DIR/tool-profile.json" \
+                --evidence "capability_registry=$GAUNTLET_ARTIFACT_DIR/capability-registry.json" \
+                --evidence "receipt_profile=$GAUNTLET_ARTIFACT_DIR/receipt-profile.json" \
+                --evidence "execution_decision=$GAUNTLET_ARTIFACT_DIR/execution-decision.json" \
+                --evidence "run_bundle=$GAUNTLET_ARTIFACT_DIR/run-bundle.json" \
+                --decision "$decision_path" || evaluation_exit=$?
+              if (( evaluation_exit != 0 )); then
+                echo "pinned benchmark evaluator failed with exit $evaluation_exit" >&2
+                rm -f "$decision_path"
+                fallback_failure="pinned benchmark evaluator failed after an earlier workflow failure"
+              else
+                fallback_failure="pinned benchmark evaluator completed without a decision"
+              fi
+            fi
+            if [[ ! -f "$decision_path" ]]; then
+              temporary_decision="$decision_path.tmp"
+              jq -n --arg failure "$fallback_failure" '{
+                schema_version: 1,
+                candidate_sha256: null,
+                baseline_sha256: null,
+                evidence_sha256: {},
+                blocked: true,
+                promotion_status: "blocked",
+                failures: [$failure],
+                review_notes: []
+              }' > "$temporary_decision"
+              mv "$temporary_decision" "$decision_path"
+            fi
+          fi
+          {
+            echo "DECISION_PATH=$decision_path"
+            echo "ARTIFACT_JSON=$candidate_path"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload candidate evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pipelock-gauntlet-candidate-attempt-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/continuous-gauntlet-pipelock.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/promotion-decision.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/execution-decision.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/run-bundle.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/run-metadata.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/pipelock-release.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/pipelock-version.txt
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/corpus-manifest.txt
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/checksums.txt
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/entrypoint-command.txt
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/entrypoint.stderr
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/entrypoint-exit.txt
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/raw-summary.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/results.jsonl
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/runner.stderr
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/command.txt
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/make-stats.txt
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/case-index.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/tool-profile.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/capability-registry.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/receipt-profile.json
+          retention-days: 14
+
+      # Enforce only after upload so a blocked candidate remains inspectable.
+      - name: Enforce candidate decision
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          test -n "${DECISION_PATH:-}" || { echo "candidate decision was not produced" >&2; exit 1; }
+          test -n "${ARTIFACT_JSON:-}" || { echo "candidate artifact was not produced" >&2; exit 1; }
+          decision_exit=0
+          python3 "$AEB_ROOT/scripts/evaluate_gauntlet_candidate.py" enforce "$DECISION_PATH" \
+            --candidate "$ARTIFACT_JSON" \
+            --baseline "$PIPELOCK_GAUNTLET_BASELINE" \
+            --result "$GAUNTLET_ARTIFACT_DIR/enforcement-result.json" \
+            --evidence "raw_summary=$GAUNTLET_ARTIFACT_DIR/raw-summary.json" \
+            --evidence "results=$GAUNTLET_ARTIFACT_DIR/results.jsonl" \
+            --evidence "runner_stderr=$GAUNTLET_ARTIFACT_DIR/runner.stderr" \
+            --evidence "command=$GAUNTLET_ARTIFACT_DIR/command.txt" \
+            --evidence "stats=$GAUNTLET_ARTIFACT_DIR/make-stats.txt" \
+            --evidence "case_index=$GAUNTLET_ARTIFACT_DIR/case-index.json" \
+            --evidence "entrypoint_command=$GAUNTLET_ARTIFACT_DIR/entrypoint-command.txt" \
+            --evidence "run_metadata=$GAUNTLET_ARTIFACT_DIR/run-metadata.json" \
+            --evidence "pipelock_release=$GAUNTLET_ARTIFACT_DIR/pipelock-release.json" \
+            --evidence "release_checksums=$GAUNTLET_ARTIFACT_DIR/checksums.txt" \
+            --evidence "pipelock_version_output=$GAUNTLET_ARTIFACT_DIR/pipelock-version.txt" \
+            --evidence "corpus_manifest=$GAUNTLET_ARTIFACT_DIR/corpus-manifest.txt" \
+            --evidence "tool_profile=$GAUNTLET_ARTIFACT_DIR/tool-profile.json" \
+            --evidence "capability_registry=$GAUNTLET_ARTIFACT_DIR/capability-registry.json" \
+            --evidence "receipt_profile=$GAUNTLET_ARTIFACT_DIR/receipt-profile.json" \
+            --evidence "execution_decision=$GAUNTLET_ARTIFACT_DIR/execution-decision.json" \
+            --evidence "run_bundle=$GAUNTLET_ARTIFACT_DIR/run-bundle.json" || decision_exit=$?
+          exit "$decision_exit"
+
+      # Aggregate floors cannot tell an equal score with different failures
+      # from the accepted result, so Pipelock enforces the exact accepted
+      # case identities itself. Runs after upload so evidence survives a block.
+      - name: Enforce Pipelock acceptance contract
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/scripts/check_gauntlet_acceptance.py" \
+            --contract "$PIPELOCK_GAUNTLET_ACCEPTANCE" \
+            --candidate "$ARTIFACT_JSON" \
+            --results "$GAUNTLET_ARTIFACT_DIR/results.jsonl"
+
+      - name: Render owner-facing run summary
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          PORTABLE_RUNNER_OUTCOME: ${{ steps.portable_runner.outcome }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GAUNTLET_ARTIFACT_DIR"
+          candidate_path="${ARTIFACT_JSON:-$GAUNTLET_ARTIFACT_DIR/continuous-gauntlet-pipelock.json}"
+          decision_path="${DECISION_PATH:-$GAUNTLET_ARTIFACT_DIR/promotion-decision.json}"
+          run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          summary_path="$GAUNTLET_ARTIFACT_DIR/owner-summary.md"
+          summary_exit=0
+          if [[ -f "$AEB_ROOT/scripts/render_gauntlet_run_summary.py" ]]; then
+            python3 "$AEB_ROOT/scripts/render_gauntlet_run_summary.py" \
+              --candidate "$candidate_path" \
+              --decision "$decision_path" \
+              --baseline "$PIPELOCK_GAUNTLET_BASELINE" \
+              --enforcement-result "$GAUNTLET_ARTIFACT_DIR/enforcement-result.json" \
+              --repository "$GITHUB_REPOSITORY" \
+              --run-url "$run_url" > "$summary_path" || summary_exit=$?
+            if [[ ! -s "$summary_path" ]]; then
+              summary_exit=1
+            fi
+          else
+            summary_exit=1
+          fi
+          if (( summary_exit != 0 )) && [[ ! -s "$summary_path" ]]; then
+            {
+              echo '## Pipelock Gauntlet candidate: BLOCKED'
+              echo
+              echo 'The owner summary could not be rendered after an earlier workflow failure. No public result changed.'
+            } > "$summary_path"
+          fi
+          if [[ -f "$GAUNTLET_ARTIFACT_DIR/entrypoint-exit.txt" ]]; then
+            entrypoint_exit="$(cat "$GAUNTLET_ARTIFACT_DIR/entrypoint-exit.txt")"
+            if [[ "$entrypoint_exit" != "0" ]]; then
+              {
+                echo
+                echo '### Portable runner failed'
+                printf 'Portable runner exit status: %s. See `entrypoint.stderr` in the candidate evidence artifact.\n' "$entrypoint_exit"
+                if [[ -s "$GAUNTLET_ARTIFACT_DIR/results.jsonl" ]]; then
+                  echo 'Result records are available for inspection; runner failure does not establish a product verdict.'
+                else
+                  echo 'No result records were produced. This is an execution failure, not a product verdict.'
+                fi
+              } >> "$summary_path"
+              summary_exit=1
+            fi
+          fi
+          if [[ "${PORTABLE_RUNNER_OUTCOME:-unknown}" != "success" ]]; then
+            {
+              echo '## Pipelock Gauntlet workflow: FAILED'
+              echo
+              echo 'The portable runner step did not complete successfully. Diagnostics may be incomplete; inspect the job log.'
+              echo
+              cat "$summary_path"
+            } > "$summary_path.tmp"
+            mv "$summary_path.tmp" "$summary_path"
+            summary_exit=1
+          fi
+          cat "$summary_path" >> "$GITHUB_STEP_SUMMARY"
+          exit "$summary_exit"
+
+      - name: Upload owner review artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pipelock-gauntlet-owner-review-attempt-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/enforcement-result.json
+            ${{ runner.temp }}/pipelock-gauntlet-candidate/owner-summary.md
+          retention-days: 14

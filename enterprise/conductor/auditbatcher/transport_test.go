@@ -1,0 +1,650 @@
+//go:build enterprise
+
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Elastic-2.0
+// Licensed under the Elastic License 2.0. See enterprise/LICENSE.
+
+package auditbatcher
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
+)
+
+func TestTransportDrain(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		statuses []int // one per request, in order
+		wantErr  bool
+		want     Stats
+	}{
+		{name: "accepted", statuses: []int{http.StatusAccepted, http.StatusAccepted}},
+		{name: "retry", statuses: []int{http.StatusServiceUnavailable}, wantErr: true, want: Stats{Pending: 2}},
+		{name: "all refused", statuses: []int{http.StatusUnprocessableEntity, http.StatusUnprocessableEntity}, wantErr: true, want: Stats{Dead: 2}},
+		{name: "refused head then accepted", statuses: []int{http.StatusUnprocessableEntity, http.StatusAccepted}, wantErr: true, want: Stats{Dead: 1}},
+		{name: "refused head then retry", statuses: []int{http.StatusUnprocessableEntity, http.StatusServiceUnavailable}, wantErr: true, want: Stats{Pending: 1, Dead: 1}},
+		{name: "accepted then retry", statuses: []int{http.StatusAccepted, http.StatusServiceUnavailable}, wantErr: true, want: Stats{Pending: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, priv, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := openTestQueue(t, Config{})
+			for _, id := range []string{"drain-first", "drain-second"} {
+				if _, err := q.Enqueue(signedTestBatch(t, id, priv)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var requests atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.statuses[requests.Add(1)-1])
+			}))
+			defer srv.Close()
+			tr, err := NewTransport(TransportConfig{Queue: q, BaseURL: srv.URL, Client: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tr.Drain(t.Context()); (err != nil) != tc.wantErr {
+				t.Errorf("Drain error=%v, want error=%v", err, tc.wantErr)
+			}
+			assertStats(t, q, tc.want)
+			if got := int(requests.Load()); got != len(tc.statuses) {
+				t.Errorf("drain attempts=%d, want %d", got, len(tc.statuses))
+			}
+		})
+	}
+}
+
+func TestTransportDrainInvalidOrCancelled(t *testing.T) {
+	var nilTransport *Transport
+	if nilTransport.Drain(t.Context()) == nil {
+		t.Fatal("nil transport accepted")
+	}
+	tr := &Transport{}
+	var absentContext context.Context
+	if tr.Drain(absentContext) == nil {
+		t.Fatal("nil context accepted")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if !errors.Is(tr.Drain(ctx), context.Canceled) {
+		t.Fatal("cancelled drain must refuse before touching the queue")
+	}
+	q := openTestQueue(t, Config{})
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tr.queue = q
+	if tr.Drain(t.Context()) == nil {
+		t.Fatal("closed queue must not report a successful drain")
+	}
+}
+
+func TestTransportDeliverOnceSuccessAcksRecord(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	q := openTestQueue(t, Config{})
+	if _, err := q.Enqueue(signedTestBatch(t, "batch-transport-success", priv)); err != nil {
+		t.Fatalf("Enqueue() error = %v", err)
+	}
+
+	var sawPath, sawMethod bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawPath = r.URL.Path == AuditBatchesPath
+		sawMethod = r.Method == http.MethodPost
+		var upload batchUpload
+		if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
+			t.Fatalf("Decode(upload) error = %v", err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	metrics := &transportMetricsRecorder{}
+	tr, err := NewTransport(TransportConfig{
+		BaseURL: srv.URL,
+		Client:  srv.Client(),
+		Queue:   q,
+		Metrics: metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+	if err := tr.DeliverOnce(t.Context()); err != nil {
+		t.Fatalf("DeliverOnce() error = %v", err)
+	}
+	if !sawPath || !sawMethod {
+		t.Fatalf("request path/method mismatch: sawPath=%v sawMethod=%v", sawPath, sawMethod)
+	}
+	assertStats(t, q, Stats{})
+	if got := metrics.delivery["success:success"]; got != 1 {
+		t.Fatalf("success metric = %d, want 1", got)
+	}
+	if metrics.lastStats != (Stats{}) {
+		t.Fatalf("last queue stats = %+v, want empty", metrics.lastStats)
+	}
+}
+
+func TestTransportDeliverOnceRetryReleasesRecord(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	q := openTestQueue(t, Config{})
+	id, err := q.Enqueue(signedTestBatch(t, "batch-transport-retry", priv))
+	if err != nil {
+		t.Fatalf("Enqueue() error = %v", err)
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	metrics := &transportMetricsRecorder{}
+	tr, err := NewTransport(TransportConfig{BaseURL: srv.URL, Client: srv.Client(), Queue: q, Metrics: metrics})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+	if err := tr.DeliverOnce(t.Context()); err == nil {
+		t.Fatal("DeliverOnce() error = nil, want retry error")
+	}
+	assertStats(t, q, Stats{Pending: 1})
+
+	record, err := q.readRecord(filepath.Join(q.pendingDir, id))
+	if err != nil {
+		t.Fatalf("readRecord(pending) error = %v", err)
+	}
+	if record.RetryCount != 1 {
+		t.Fatalf("RetryCount = %d, want 1", record.RetryCount)
+	}
+	if got := metrics.delivery["retry:http_server_error"]; got != 1 {
+		t.Fatalf("retry metric = %d, want 1", got)
+	}
+}
+
+func TestTransportDeliverOnceClientErrorDropsRecord(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	q := openTestQueue(t, Config{})
+	id, err := q.Enqueue(signedTestBatch(t, "batch-transport-drop", priv))
+	if err != nil {
+		t.Fatalf("Enqueue() error = %v", err)
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	metrics := &transportMetricsRecorder{}
+	tr, err := NewTransport(TransportConfig{BaseURL: srv.URL, Client: srv.Client(), Queue: q, Metrics: metrics})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+	if err := tr.DeliverOnce(t.Context()); err == nil {
+		t.Fatal("DeliverOnce() error = nil, want terminal delivery error")
+	}
+	assertStats(t, q, Stats{Dead: 1})
+
+	record, err := q.readRecord(filepath.Join(q.deadDir, id))
+	if err != nil {
+		t.Fatalf("readRecord(dead) error = %v", err)
+	}
+	if record.DroppedReason != deliveryReasonClientError {
+		t.Fatalf("DroppedReason = %q, want %q", record.DroppedReason, deliveryReasonClientError)
+	}
+	if got := metrics.delivery["drop:http_client_error"]; got != 1 {
+		t.Fatalf("drop metric = %d, want 1", got)
+	}
+}
+
+func TestTransportDeliverOnceQueueEmpty(t *testing.T) {
+	q := openTestQueue(t, Config{})
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	defer srv.Close()
+
+	tr, err := NewTransport(TransportConfig{BaseURL: srv.URL, Client: srv.Client(), Queue: q})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+	if err := tr.DeliverOnce(t.Context()); !errors.Is(err, ErrQueueEmpty) {
+		t.Fatalf("DeliverOnce() = %v, want ErrQueueEmpty", err)
+	}
+}
+
+func TestNewTransportRequiresHTTPSBaseURL(t *testing.T) {
+	q := openTestQueue(t, Config{})
+	_, err := NewTransport(TransportConfig{BaseURL: "http://conductor.example", Client: http.DefaultClient, Queue: q})
+	if err == nil {
+		t.Fatal("NewTransport() error = nil, want HTTPS requirement")
+	}
+}
+
+// TestTransportWireFormat_StableContract pins the JSON contract Boss-side
+// ingest will need to honor. Drift in field names or shape breaks every
+// deployed follower the moment Boss is built. Decode-side checks are
+// intentionally strict: top-level keys are exactly {envelope, payload};
+// payload is a base64-encoded string of the raw bytes; envelope round-trips
+// to the same AuditBatchEnvelope the queue stored.
+func TestTransportWireFormat_StableContract(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	q := openTestQueue(t, Config{})
+	batch := signedTestBatch(t, "batch-wire-format", priv)
+	if _, err := q.Enqueue(batch); err != nil {
+		t.Fatalf("Enqueue() error = %v", err)
+	}
+
+	type wireShape struct {
+		Envelope json.RawMessage `json:"envelope"`
+		Payload  string          `json:"payload"`
+	}
+	var capturedRaw json.RawMessage
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("ReadAll(body) error = %v", err)
+		}
+		capturedRaw = body
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	tr, err := NewTransport(TransportConfig{BaseURL: srv.URL, Client: srv.Client(), Queue: q})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+	if err := tr.DeliverOnce(t.Context()); err != nil {
+		t.Fatalf("DeliverOnce() error = %v", err)
+	}
+
+	// Top-level shape: exactly {envelope, payload}.
+	var topLevel map[string]json.RawMessage
+	if err := json.Unmarshal(capturedRaw, &topLevel); err != nil {
+		t.Fatalf("Unmarshal(topLevel) error = %v", err)
+	}
+	if len(topLevel) != 2 {
+		t.Fatalf("top-level keys = %d, want exactly 2 (envelope, payload). got=%v", len(topLevel), topLevel)
+	}
+	if _, ok := topLevel["envelope"]; !ok {
+		t.Fatal(`top-level missing "envelope" key`)
+	}
+	if _, ok := topLevel["payload"]; !ok {
+		t.Fatal(`top-level missing "payload" key`)
+	}
+
+	// Strict decode against the contract.
+	var wire wireShape
+	dec := json.NewDecoder(bytes.NewReader(capturedRaw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&wire); err != nil {
+		t.Fatalf("strict decode error = %v; wire format must be {envelope, payload} with no extra keys", err)
+	}
+	decodedPayload, err := base64.StdEncoding.DecodeString(wire.Payload)
+	if err != nil {
+		t.Fatalf("payload not standard base64: %v", err)
+	}
+	if string(decodedPayload) != string(batch.Payload) {
+		t.Fatalf("payload round-trip mismatch: got=%q want=%q", decodedPayload, batch.Payload)
+	}
+	// Envelope must include the signed BatchID - proves the producer envelope
+	// was forwarded, not a sanitized copy.
+	var envCheck struct {
+		BatchID string `json:"batch_id"`
+	}
+	if err := json.Unmarshal(wire.Envelope, &envCheck); err != nil {
+		t.Fatalf("envelope decode error = %v", err)
+	}
+	if envCheck.BatchID != "batch-wire-format" {
+		t.Fatalf("envelope.batch_id = %q, want batch-wire-format", envCheck.BatchID)
+	}
+}
+
+// TestTransportRun_GracefulShutdown spins Run on a server that holds the
+// delivery request open until ctx cancellation, then asserts Run returns
+// ctx.Err() within a bounded window without burning a retry attempt. Without
+// this, a stuck transport could hang pipelock shutdown indefinitely or make
+// restarts consume retry budget.
+func TestTransportRun_GracefulShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*Transport, context.Context) error
+	}{{"run", (*Transport).Run}, {"drain", (*Transport).Drain}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, priv, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatalf("GenerateKey() error = %v", err)
+			}
+			q := openTestQueue(t, Config{})
+			id, err := q.Enqueue(signedTestBatch(t, "batch-shutdown", priv))
+			if err != nil {
+				t.Fatalf("Enqueue() error = %v", err)
+			}
+			attempted := make(chan struct{})
+			releaseHandler := make(chan struct{})
+			var attemptedOnce sync.Once
+			var releaseOnce sync.Once
+			releaseServer := func() {
+				releaseOnce.Do(func() { close(releaseHandler) })
+			}
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				attemptedOnce.Do(func() { close(attempted) })
+				select {
+				case <-r.Context().Done():
+				case <-releaseHandler:
+				}
+			}))
+			defer func() {
+				releaseServer()
+				srv.Close()
+			}()
+
+			tr, err := NewTransport(TransportConfig{
+				BaseURL:    srv.URL,
+				Client:     srv.Client(),
+				Queue:      q,
+				RetryDelay: 10 * time.Millisecond,
+				EmptyDelay: 10 * time.Millisecond,
+				// High ceiling so any accidental retry-loop-until-cancel path is
+				// exercised without the dead-letter escalation firing - this test
+				// asserts Dead == 0 and RetryCount == 0.
+				MaxDeliveryAttempts: 1_000_000,
+			})
+			if err != nil {
+				t.Fatalf("NewTransport() error = %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			var wg sync.WaitGroup
+			runErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runErrCh <- tc.run(tr, ctx)
+			}()
+
+			select {
+			case <-attempted:
+			case <-time.After(testwait.Deadline(time.Second)):
+				t.Fatal("transport did not attempt send within 1s")
+			}
+			cancel()
+
+			select {
+			case err := <-runErrCh:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Run() = %v, want context.Canceled", err)
+				}
+			case <-time.After(testwait.Deadline(time.Second)):
+				t.Fatal("Run() did not return within 1s after context cancellation")
+			}
+			wg.Wait()
+			releaseServer()
+
+			// Record must still be present (retry kept it pending) or back in pending.
+			// Either way, no data loss on shutdown.
+			stats, err := q.Stats()
+			if err != nil {
+				t.Fatalf("Stats() error = %v", err)
+			}
+			if stats.Pending+stats.Inflight+stats.Dead != 1 {
+				t.Fatalf("total records = %d, want 1 (no loss on shutdown). stats=%+v", stats.Pending+stats.Inflight+stats.Dead, stats)
+			}
+			if stats.Dead != 0 {
+				t.Fatalf("dead=%d, want 0 (5xx is retry, not dead-letter)", stats.Dead)
+			}
+			var recordPath string
+			switch {
+			case stats.Pending == 1:
+				recordPath = filepath.Join(q.pendingDir, id)
+			case stats.Inflight == 1:
+				recordPath = filepath.Join(q.inflightDir, id)
+			default:
+				t.Fatalf("stats=%+v, want one pending or inflight record", stats)
+			}
+			record, err := q.readRecord(recordPath)
+			if err != nil {
+				t.Fatalf("readRecord(%s) error = %v", recordPath, err)
+			}
+			if record.RetryCount != 0 {
+				t.Fatalf("retry_count after cancellation = %d, want 0", record.RetryCount)
+			}
+		})
+	}
+}
+
+// TestTransportDeliverOnceDropsAfterMaxAttempts proves the dead-letter ceiling:
+// a permanently-5xx (poison) batch must not be re-released for retry forever.
+// Once the configured max-delivery-attempts ceiling is reached, the record is
+// escalated to the dead-letter directory (reason max_retries) so the FIFO head
+// unblocks and a good batch behind it can be delivered.
+func TestTransportDeliverOnceDropsAfterMaxAttempts(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	q := openTestQueue(t, Config{})
+	poisonID, err := q.Enqueue(signedTestBatch(t, "batch-poison", priv))
+	if err != nil {
+		t.Fatalf("Enqueue(poison) error = %v", err)
+	}
+	if _, err := q.Enqueue(signedTestBatch(t, "batch-good", priv)); err != nil {
+		t.Fatalf("Enqueue(good) error = %v", err)
+	}
+
+	const maxAttempts = 3
+	var poisonStatus int32 = http.StatusInternalServerError
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var upload batchUpload
+		if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
+			t.Fatalf("Decode(upload) error = %v", err)
+		}
+		if upload.Envelope.BatchID == "batch-poison" {
+			w.WriteHeader(int(atomic.LoadInt32(&poisonStatus)))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	metrics := &transportMetricsRecorder{}
+	tr, err := NewTransport(TransportConfig{
+		BaseURL:             srv.URL,
+		Client:              srv.Client(),
+		Queue:               q,
+		Metrics:             metrics,
+		MaxDeliveryAttempts: maxAttempts,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+
+	// First maxAttempts-1 deliveries release the poison for retry (it stays the
+	// FIFO head); the maxAttempts-th delivery exhausts the ceiling and drops it.
+	for i := 0; i < maxAttempts; i++ {
+		if err := tr.DeliverOnce(t.Context()); err == nil {
+			t.Fatalf("DeliverOnce() attempt %d error = nil, want retry/drop error", i+1)
+		}
+	}
+
+	// Poison must now be dead-lettered with reason max_retries.
+	assertStats(t, q, Stats{Pending: 1, Dead: 1})
+	deadRecord, err := q.readRecord(filepath.Join(q.deadDir, poisonID))
+	if err != nil {
+		t.Fatalf("readRecord(dead) error = %v", err)
+	}
+	if deadRecord.DroppedReason != dropReasonMaxRetries {
+		t.Fatalf("DroppedReason = %q, want %q", deadRecord.DroppedReason, dropReasonMaxRetries)
+	}
+	if got := metrics.delivery["drop:"+dropReasonMaxRetries]; got != 1 {
+		t.Fatalf("drop:max_retries metric = %d, want 1", got)
+	}
+
+	// The good batch behind the poison must now deliver (head unblocked).
+	if err := tr.DeliverOnce(t.Context()); err != nil {
+		t.Fatalf("DeliverOnce(good) error = %v", err)
+	}
+	assertStats(t, q, Stats{Dead: 1})
+	if got := metrics.delivery["success:success"]; got != 1 {
+		t.Fatalf("success metric = %d, want 1", got)
+	}
+}
+
+// TestTransportDeliverOnceTransientRecoversBeforeCeiling proves no premature
+// drop: a batch that fails transiently and then recovers BEFORE the ceiling is
+// delivered successfully and never reaches the dead-letter directory.
+func TestTransportDeliverOnceTransientRecoversBeforeCeiling(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	q := openTestQueue(t, Config{})
+	if _, err := q.Enqueue(signedTestBatch(t, "batch-transient", priv)); err != nil {
+		t.Fatalf("Enqueue() error = %v", err)
+	}
+
+	const maxAttempts = 5
+	var attempts int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Fail the first maxAttempts-1 attempts, then succeed exactly at the
+		// last permitted attempt - the boundary that must NOT drop.
+		if atomic.AddInt32(&attempts, 1) < maxAttempts {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	metrics := &transportMetricsRecorder{}
+	tr, err := NewTransport(TransportConfig{
+		BaseURL:             srv.URL,
+		Client:              srv.Client(),
+		Queue:               q,
+		Metrics:             metrics,
+		MaxDeliveryAttempts: maxAttempts,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+
+	for i := 0; i < maxAttempts-1; i++ {
+		if err := tr.DeliverOnce(t.Context()); err == nil {
+			t.Fatalf("DeliverOnce() attempt %d error = nil, want retry error", i+1)
+		}
+		// Must stay pending for retry, never dead-lettered before the ceiling.
+		assertStats(t, q, Stats{Pending: 1})
+	}
+	if err := tr.DeliverOnce(t.Context()); err != nil {
+		t.Fatalf("DeliverOnce(recover) error = %v", err)
+	}
+	assertStats(t, q, Stats{})
+	if got := metrics.delivery["drop:"+dropReasonMaxRetries]; got != 0 {
+		t.Fatalf("drop:max_retries metric = %d, want 0 (no premature drop)", got)
+	}
+	if got := metrics.delivery["success:success"]; got != 1 {
+		t.Fatalf("success metric = %d, want 1", got)
+	}
+}
+
+func TestTransportDeliverOnceDropsCorruptMaxRetryCountWithoutOverflow(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	q := openTestQueue(t, Config{})
+	id, err := q.Enqueue(signedTestBatch(t, "batch-max-retry-corrupt", priv))
+	if err != nil {
+		t.Fatalf("Enqueue() error = %v", err)
+	}
+	path := filepath.Join(q.pendingDir, id)
+	record, err := q.readRecord(path)
+	if err != nil {
+		t.Fatalf("readRecord() error = %v", err)
+	}
+	record.RetryCount = ^uint64(0)
+	data, err := encryptDiskRecord(record, q.keyring)
+	if err != nil {
+		t.Fatalf("encryptDiskRecord(record) error = %v", err)
+	}
+	if err := durableWrite(path, data); err != nil {
+		t.Fatalf("durableWrite(record) error = %v", err)
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	tr, err := NewTransport(TransportConfig{
+		BaseURL:             srv.URL,
+		Client:              srv.Client(),
+		Queue:               q,
+		MaxDeliveryAttempts: 10,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+	if err := tr.DeliverOnce(t.Context()); err == nil {
+		t.Fatal("DeliverOnce() error = nil, want drop error")
+	}
+	assertStats(t, q, Stats{Dead: 1})
+	deadRecord, err := q.readRecord(filepath.Join(q.deadDir, id))
+	if err != nil {
+		t.Fatalf("readRecord(dead) error = %v", err)
+	}
+	if deadRecord.DroppedReason != dropReasonMaxRetries {
+		t.Fatalf("DroppedReason = %q, want %q", deadRecord.DroppedReason, dropReasonMaxRetries)
+	}
+}
+
+func TestTransportRunRejectsNilContext(t *testing.T) {
+	q := openTestQueue(t, Config{})
+	tr, err := NewTransport(TransportConfig{BaseURL: "https://conductor.example", Client: http.DefaultClient, Queue: q})
+	if err != nil {
+		t.Fatalf("NewTransport() error = %v", err)
+	}
+	if err := tr.Run(nilTestContext()); err == nil || err.Error() != "auditbatcher: nil context" {
+		t.Fatalf("Run(nil) = %v, want nil context error", err)
+	}
+}
+
+func nilTestContext() context.Context {
+	return nil
+}
+
+type transportMetricsRecorder struct {
+	delivery  map[string]int
+	lastStats Stats
+}
+
+func (r *transportMetricsRecorder) RecordConductorAuditQueue(stats Stats) {
+	r.lastStats = stats
+}
+
+func (r *transportMetricsRecorder) RecordConductorAuditDelivery(outcome, reason string) {
+	if r.delivery == nil {
+		r.delivery = make(map[string]int)
+	}
+	r.delivery[outcome+":"+reason]++
+}

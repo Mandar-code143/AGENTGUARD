@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Example verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/example-verification.yaml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'Makefile'
+      - 'cmd/pipelock/**'
+      - 'configs/**'
+      - 'enterprise/**'
+      - 'examples/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'internal/**'
+      - 'scripts/e2e/**'
+      - 'scripts/ci_process_supervisor.py'
+      - 'scripts/git-version.sh'
+      - 'scripts/test_e2e_hermetic.py'
+      - 'scripts/test_example_verification_workflow.py'
+      - 'scripts/verify-examples.sh'
+  pull_request:
+    paths:
+      - '.github/workflows/example-verification.yaml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'Makefile'
+      - 'cmd/pipelock/**'
+      - 'configs/**'
+      - 'enterprise/**'
+      - 'examples/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'internal/**'
+      - 'scripts/e2e/**'
+      - 'scripts/ci_process_supervisor.py'
+      - 'scripts/git-version.sh'
+      - 'scripts/test_e2e_hermetic.py'
+      - 'scripts/test_example_verification_workflow.py'
+      - 'scripts/verify-examples.sh'
+
+concurrency:
+  group: example-verification-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Examples and installation E2E (advisory, not required)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Check runner dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v jq
+          command -v npx
+          command -v python3
+
+      # Shared runners exhaust Docker Hub's anonymous pull limit, which failed
+      # the compose examples with toomanyrequests before any verifier ran.
+      # Route Docker Hub pulls through Google's public pull-through cache; the
+      # daemon falls back to Docker Hub for anything the cache lacks, and the
+      # shipped example files are unchanged. Without a Docker daemon this step
+      # leaves pulls alone so the verifiers still report their own skips.
+      - name: Pull Docker Hub images through a public mirror
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! systemctl is-active --quiet docker; then
+            printf '::notice::No running Docker daemon; Docker Hub pulls are left unchanged.\n'
+            exit 0
+          fi
+          conf=/etc/docker/daemon.json
+          current='{}'
+          if sudo test -s "$conf"; then current="$(sudo cat "$conf")"; fi
+          jq '."registry-mirrors" = (((."registry-mirrors" // []) + ["https://mirror.gcr.io"]) | unique)' <<<"$current" \
+            | sudo tee "$conf" >/dev/null
+          sudo systemctl restart docker
+          timeout 60 bash -c 'until sudo docker info >/dev/null 2>&1; do sleep 1; done'
+          sudo docker info --format 'registry mirrors: {{json .RegistryConfig.Mirrors}}'
+
+      - name: Run shipped verification scripts
+        id: verification
+        continue-on-error: true
+        env:
+          PIPELOCK_E2E_LIVE_UPSTREAM: '1'
+        run: make verify-examples
+
+      - name: Browser reproduction regressions against the built candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          PIPELOCK_BROWSER_TEST_BIN="$PWD/pipelock" \
+            python3 -m unittest discover -s scripts/e2e/browser_repro -p 'test_*.py'
+          node --check scripts/e2e/browser_repro/driver.mjs
+          node --test scripts/e2e/browser_repro/test_contracts.mjs
+
+      - name: Report verification result
+        if: ${{ always() }}
+        shell: bash
+        env:
+          VERIFICATION_OUTCOME: ${{ steps.verification.outcome }}
+        run: |
+          if [[ "$VERIFICATION_OUTCOME" == "success" ]]; then
+            printf 'Example verification completed without failures.\n'
+          else
+            printf '::warning::Example verification reported failures. This check fails on purpose so the failures are visible, and it must not be added to branch protection until the preconditions in this file are met.\n'
+            exit 1
+          fi

@@ -1,0 +1,1314 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"context"
+	"crypto/sha256"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"unicode"
+
+	"github.com/luckyPipewrench/pipelock/internal/carddlp"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
+)
+
+type decodingMemoKey struct {
+	knownCredit      int
+	text             string
+	includeURL       bool
+	minPrefix        int
+	inbound          bool
+	keyword          bool
+	reportWorkLimits bool
+}
+
+// decodingMemo shares immutable decoded and normalized views within one scan.
+// Findings and scan policy remain request-scoped. The compiled terminal plan
+// separately retains bounded, context-independent proofs of no lane admission.
+// Payload-cache limits stop caching, not decoding. If required replay
+// metadata cannot fit its separate bounded charge, inspection is marked
+// incomplete and the existing directional policy applies.
+//
+// incomplete records that some decode or HTML entity chain in this scan
+// stopped at a depth or work bound with decodable work left. It is a property of the
+// scan, not of one view, so it survives cache hits and unretained decodes.
+type decodingMemo struct {
+	receiptCards        bool           // strict policy follows the existing decode pipeline
+	receiptDecodes      *sharedDecodes // immutable decode outputs only, with local replay accounting
+	cardPolicyStrict    bool           // reconstructed card runs never use bare-text warn policy
+	urlCardDecodes      *decodingMemo  // deferred card-only views finalize after the parent
+	minimumDecodedBytes int            // necessary output width for a restricted pattern partition
+	urlCardWork         uint64         // scan-local URL work makes a decoded result ineligible for caching
+	cardSource          bool           // match cards on their boundary-preserving source in a shared pass
+	cardText            bool           // preserve table and line boundaries for card-only scans
+	// urlAccounting marks a URL scan's memo. URL checks keep the inbound
+	// decode accounting for their direction, but their verdicts depend on
+	// whether a rescan finished cleanly, so a work-budget stop there is not
+	// reported as a partial-inspection warning. Text scans report it.
+	urlAccounting bool
+	// issuedQueryJoin and issuedPathSeam are set only by a URL scan whose
+	// context carries an issuer joined-view allowance that vouched for every
+	// query value (and, for the seam, the whole path) of this exact request.
+	// They suppress only the views built by JOINING separate components,
+	// never the per-component views. See WithIssuerJoinedViewAllowance.
+	issuedQueryJoin              bool
+	issuedPathSeam               bool
+	issuedNumericCardJoin        IssuerNumericCardJoinAllowance
+	issuedNumericRawParts        []string
+	reassemblyReplayPayloads     map[assembledPayloadKey][]*assembledPayload
+	reassemblyReplayPayloadCount int
+	reassemblyRecipeCache        *assembledRecipeCache
+	reassemblyPendingReplay      map[int]*assembledPayload
+	reassemblyReplayParents      map[string]*assembledPayload
+	reassemblyKindInsensitive    bool
+	reassemblyPatternLimit       textDLPPatternSet
+	reassemblyPatternSelected    bool
+	reassemblyPatterns           textDLPPatternSet
+	assembledBytes               int
+	assembledKeywordReplays      map[assembledReplayKey][]assembledKeywordCandidate
+	assembledAllowance           *assembledAllowance
+	reassemblyBudget             assembledBudget
+	assembledProjectionTable     []assembledProjectionEntry
+	assembledProjectionStorage   *assembledProjectionStorage
+	assembledProjectionFirst     [5]assembledProjectionEntry
+	assembledProjectionEntries   int
+	reassemblyDeferred           bool
+	reassemblyNestedDeferred     bool
+	reassemblyNestedPending      []int
+	reassemblyInbound            bool
+	reassemblyPending            []string
+	reassemblyViewKinds          map[string]assembledViewKind
+	reassemblyTextRoots          map[string]bool
+	reassemblyDecoded            map[decodingMemoKey]assembledViewKind
+	reassemblyDecodedBytes       int
+	reassemblyParents            map[string]string
+	reassemblyIncomplete         bool
+	// scanCtx bounds terminal finalization. A canceled caller stops later
+	// views and long walks. That stop stays off the inspection-limit flags:
+	// the caller reports cancellation from its own context check.
+	scanCtx context.Context
+	// scanStop is set only when the scan starts with a live context. A
+	// context that is already canceled still produces its findings and is
+	// reported incomplete by the caller. A cancel that arrives during the
+	// scan stops later patterns and decode walks.
+	scanStop                bool
+	assembledCharged        map[string]*assembledCharges
+	assembledChargeRegistry *assembledChargeRegistry
+	assembledDelta          *assembledDeltaRegistry
+	reassemblyInspected     int
+	reassemblyProduced      map[assembledIdentity]struct{}
+	reassemblyPlan          *reassemblyPlan
+	reassemblySeen          map[string]int
+	reassemblyFindings      []TextDLPMatch
+
+	keywordPresence map[keywordPresenceKey]bool
+	keywordMode     bool
+	keywordBudget   *keywordWorkBudget
+	keywordUnit     string
+	// keywordInput is the text DLP input whose keyword unit is keywordUnit.
+	keywordInput   string
+	keywordRawURL  string
+	keywordURL     *urlKeywordContext
+	keywordSources map[string][]*keywordDecodeSource
+	views          map[decodingMemoKey]memoDecode
+	normalized     map[string]string
+	retainedBytes  int
+	incomplete     bool
+	inbound        bool
+	// knownPrefixFindings are pattern matches on views the ordinary decode
+	// graph did not contain. Known-prefix recovery produces them, and a
+	// finished continuation no longer has a candidate-cap refusal to stand
+	// in for that inspection.
+	knownPrefixFindings []TextDLPMatch
+	// shared, when set, replaces views and normalized as the cache. It is
+	// owned by a caller that scans several views of one message.
+	shared *sharedDecodes
+	// decodedMatches holds pattern results for decoded candidates; see
+	// matchDecoded. Keys hold a digest instead of the candidate, so each
+	// entry has a fixed charge; see decodedMatchReserve.
+	decodedMatches      map[decodedMatchCacheKey][]TextDLPMatch
+	decodedMatchesBytes int
+	// The whitespace-compacted view of the last text compacted in this scan.
+	// The core floor and configured patterns both compact the same view.
+	compactSource, compactText string
+	compactOffsets             []int
+	compactView                *matchingView
+	compactReady               bool
+}
+
+// Complete text scans own these memos until finalization. Resetting every field
+// before reuse releases payloads and prevents one scan's state crossing into
+// another; retained projection metadata has its own cleared storage pool.
+var textDecodingMemoPool = sync.Pool{New: func() any { return &decodingMemo{} }}
+
+// A receipt reconstructs many short views. Recycle their small maps after
+// clearing them. The scan's original entry/byte admission rules still apply.
+const maxRecycledReceiptEntries = 48
+
+var (
+	receiptDecodedMatchesPool = sync.Pool{}
+	receiptNormalizedPool     = sync.Pool{}
+)
+
+func textDecodingMemo(shared *sharedDecodes, inbound bool, allowance *assembledAllowance, kindInsensitive bool) *decodingMemo {
+	memo, _ := textDecodingMemoPool.Get().(*decodingMemo)
+	if memo == nil {
+		memo = &decodingMemo{}
+	}
+	*memo = decodingMemo{shared: shared, reassemblyDeferred: true, reassemblyInbound: inbound, assembledAllowance: allowance, reassemblyKindInsensitive: kindInsensitive}
+	memo.assembledStorage()
+	return memo
+}
+
+func (m *decodingMemo) releaseTextDecodingMemo() {
+	m.releaseProjection()
+	if m.urlCardDecodes != nil {
+		m.urlCardDecodes.releaseTextDecodingMemo()
+	}
+	if m.receiptCards {
+		if m.decodedMatches != nil && len(m.decodedMatches) <= maxRecycledReceiptEntries {
+			clear(m.decodedMatches)
+			receiptDecodedMatchesPool.Put(m.decodedMatches)
+		}
+		if m.normalized != nil && len(m.normalized) <= maxRecycledReceiptEntries {
+			clear(m.normalized)
+			receiptNormalizedPool.Put(m.normalized)
+		}
+	}
+	*m = decodingMemo{}
+	textDecodingMemoPool.Put(m)
+}
+
+// compactWhitespace returns compactTextDLPWhitespaceWithOffsets(text) when
+// text holds whitespace, and text with nil offsets when it holds none; for
+// normalized (valid UTF-8) text that is exactly compactTextDLPWhitespace's
+// result. Callers only read the offsets.
+func (m *decodingMemo) compactWhitespace(text string) (string, []int) {
+	compacted, offsets, _ := m.compactWhitespaceWithView(text, nil)
+	return compacted, offsets
+}
+
+func (m *decodingMemo) compactWhitespaceWithView(text string, parent *matchingView) (string, []int, *matchingView) {
+	if m != nil && m.compactReady && m.compactSource == text {
+		m.reassemblyDerive(text, m.compactText)
+		view := m.compactView
+		if view != nil && view.parent != parent {
+			view = nil
+		}
+		return m.compactText, m.compactOffsets, view
+	}
+	compacted, offsets := text, []int(nil)
+	var edits []matchingEdit
+	if strings.ContainsFunc(text, unicode.IsSpace) {
+		if parent == nil {
+			compacted, offsets = compactTextDLPWhitespaceWithOffsets(text)
+		} else {
+			compacted, offsets = compactTextDLPWhitespaceWithEdits(text, &edits)
+		}
+	}
+	view := parent.derive(compacted, edits)
+	if m != nil {
+		compacted = m.rememberGraphTransform(text, compacted, assembledPayloadWhitespace)
+		if m.replayPayload(text) == nil && m.replayPayload(compacted) == nil && m.reservePayloadBytes(cap(offsets)*int(reflect.TypeFor[int]().Size())) {
+			m.compactSource, m.compactText, m.compactOffsets, m.compactReady = m.canonicalPayload(text), compacted, offsets, true
+			m.compactView = view
+		}
+		m.reassemblyDerive(text, compacted)
+	}
+	return compacted, offsets, view
+}
+
+// releaseDetectorCache ends the local pattern phase's whitespace retention.
+// Pattern results stay: known-prefix recovery repeats the same pattern checks
+// on views the ordinary phase already matched, and each retained result keeps
+// its fixed charge until the memo is released. Call only after the pattern
+// phase's synchronous consumers have returned. Shared entries remain live for
+// other scans and keep their existing ownership.
+func (m *decodingMemo) releaseDetectorCache() {
+	if m == nil || m.shared != nil || !m.compactReady {
+		return
+	}
+	m.retainedBytes -= cap(m.compactOffsets) * int(reflect.TypeFor[int]().Size())
+	m.compactSource, m.compactText, m.compactOffsets, m.compactReady = "", "", nil, false
+	m.compactView = nil
+}
+
+// decodedMatchKey identifies one pattern-set match over a decoded candidate:
+// the core floor or the configured patterns. The result depends only on the
+// scanner's compiled patterns, the candidate bytes and its encoding label.
+type decodedMatchKey struct {
+	scanner  *Scanner
+	text     string
+	encoding string
+	core     bool
+	// Normalized core keys cannot alias source-context lookup keys.
+	normalizedCore bool
+	// cardOnly marks a configured-pattern result restricted to card rules.
+	cardOnly     bool
+	cardSource   bool
+	receiptCards bool
+}
+
+type shortDecodedMatchKey struct {
+	scanner        *Scanner
+	text           string
+	encoding       string
+	core           bool
+	normalizedCore bool
+	cardOnly       bool
+	cardSource     bool
+	receiptCards   bool
+}
+
+const maxShortDecodedMatchBytes = 64
+
+// decodedMatchCacheKey stores a decodedMatchKey without its candidate text.
+// The retained entry holds the SHA-256 digest and length of that text, so a
+// result occupies a fixed charge instead of a copy of a view that can reach
+// the full message size. Every other key field is kept as it is.
+type decodedMatchCacheKey struct {
+	scanner        *Scanner
+	digest         [sha256.Size]byte
+	length         int
+	encoding       string
+	core           bool
+	normalizedCore bool
+	cardOnly       bool
+	cardSource     bool
+	receiptCards   bool
+}
+
+// decodedMatchEntrySize is one retained entry's fixed storage: its key and
+// the result slice header.
+var decodedMatchEntrySize = int(reflect.TypeFor[decodedMatchCacheKey]().Size() + reflect.TypeFor[[]TextDLPMatch]().Size())
+
+func (k decodedMatchKey) cacheKey() decodedMatchCacheKey {
+	return decodedMatchCacheKey{scanner: k.scanner, digest: sum256String(k.text), length: len(k.text), encoding: k.encoding, core: k.core, normalizedCore: k.normalizedCore, cardOnly: k.cardOnly, cardSource: k.cardSource, receiptCards: k.receiptCards}
+}
+
+func (k decodedMatchKey) shortKey() shortDecodedMatchKey {
+	return shortDecodedMatchKey(k)
+}
+
+func (k decodedMatchKey) match(normalized string, lowered *dlpLoweredBytes, memo *decodingMemo) []TextDLPMatch {
+	if k.core {
+		return k.scanner.matchCoreDLPPatternsLowered(normalized, k.encoding, lowered, memo)
+	}
+	patterns := textDLPAllPatterns
+	if k.cardOnly {
+		patterns = textDLPCardPatterns
+	}
+	return k.scanner.matchDLPPatternsLoweredWithDecodes(normalized, k.encoding, k.text, lowered, patterns, memo)
+}
+
+// sharedDecodes lets the scans of one message's views reuse each other's
+// immutable decoded and normalized results. A decode is a pure function of
+// its key and a normalization of its input, so a reused entry is the value a
+// fresh call would compute. Per-scan state (incomplete, inbound) stays on
+// each scan's own decodingMemo; an incomplete entry still marks every scan
+// that reads it. The same retention limits as one scan stop caching, never
+// decoding.
+type seedCleanSegKey struct {
+	seg            string
+	minWords       int
+	verifyChecksum bool
+}
+
+type sharedDecodes struct {
+	mu                  sync.Mutex
+	store               decodingMemo
+	receiptNormalized   map[string]string
+	receiptNormBytes    int
+	shortDecodedMatches map[shortDecodedMatchKey][]TextDLPMatch
+	shortDecodedBytes   int
+	seedCleanSeg        map[seedCleanSegKey]struct{}
+	seedCleanBytes      int
+	lowered             map[string]int
+	loweredValues       []dlpLoweredBytes
+	loweredBytes        int
+	receiptGrammar      map[*assembledShape]map[string]bool
+	receiptGrammarBytes int
+	work                *sharedDLPWork // set only on non-pooled stores used by tests
+}
+
+type sharedDecodesKey struct{}
+
+// sharedDecodesPool recycles stores between messages. A recycled store is
+// cleared first, and every entry is a pure function of its full key, so even a
+// scan still holding an old context reads only values it would compute.
+var sharedDecodesPool = sync.Pool{New: func() any { return &sharedDecodes{} }}
+
+// WithSharedDecodes returns a context whose text DLP scans share decoded
+// views, and a release function the caller runs once those scans finish.
+func WithSharedDecodes(ctx context.Context) (context.Context, func()) {
+	shared, _ := sharedDecodesPool.Get().(*sharedDecodes)
+	if shared == nil {
+		shared = &sharedDecodes{}
+	}
+	shared.mu.Lock()
+	// A caller may still hold a released context. Its immutable computations
+	// remain valid, but any entries it added belong to the old borrow.
+	shared.store.reset()
+	clear(shared.receiptNormalized)
+	shared.receiptNormBytes = 0
+	clear(shared.shortDecodedMatches)
+	shared.shortDecodedBytes = 0
+	clear(shared.seedCleanSeg)
+	shared.seedCleanBytes = 0
+	clear(shared.receiptGrammar)
+	shared.receiptGrammarBytes = 0
+	clear(shared.lowered)
+	clear(shared.loweredValues)
+	shared.loweredValues = shared.loweredValues[:0]
+	shared.loweredBytes = 0
+	shared.store.retainedBytes = cap(shared.loweredValues) * loweredViewSize
+	shared.mu.Unlock()
+	return context.WithValue(ctx, sharedDecodesKey{}, shared), func() {
+		shared.mu.Lock()
+		shared.store.reset()
+		clear(shared.receiptNormalized)
+		shared.receiptNormBytes = 0
+		clear(shared.shortDecodedMatches)
+		shared.shortDecodedBytes = 0
+		clear(shared.seedCleanSeg)
+		shared.seedCleanBytes = 0
+		clear(shared.receiptGrammar)
+		shared.receiptGrammarBytes = 0
+		clear(shared.lowered)
+		clear(shared.loweredValues)
+		shared.loweredValues = shared.loweredValues[:0]
+		shared.loweredBytes = 0
+		shared.mu.Unlock()
+		sharedDecodesPool.Put(shared)
+	}
+}
+
+// reset empties the caches and keeps their storage for reuse.
+func (m *decodingMemo) reset() {
+	clear(m.views)
+	clear(m.normalized)
+	clear(m.decodedMatches)
+	m.retainedBytes = 0
+	m.decodedMatchesBytes = 0
+	m.knownPrefixFindings = nil
+	m.reassemblyRecipeCache.release()
+	m.reassemblyRecipeCache = nil
+}
+
+func sharedDecodesFrom(ctx context.Context) *sharedDecodes {
+	if ctx == nil {
+		return nil
+	}
+	shared, _ := ctx.Value(sharedDecodesKey{}).(*sharedDecodes)
+	return shared
+}
+
+func (s *sharedDecodes) decode(key decodingMemoKey) ([]decodedResult, bool, bool) {
+	views, complete, retained, _ := s.decodeDetailed(key)
+	return views, complete, retained
+}
+
+func (s *sharedDecodes) decodeDetailed(key decodingMemoKey) ([]decodedResult, bool, bool, bool) {
+	return s.decodeDetailedAfter(key, nil)
+}
+
+// decodeDetailedAfter uses a caller's earlier result for the same key in place
+// of recomputing it. The decode is a pure function of its key, so every later
+// step, including the retention attempt, sees the value a fresh call computes.
+func (s *sharedDecodes) decodeDetailedAfter(key decodingMemoKey, prior *decodedRun) ([]decodedResult, bool, bool, bool) {
+	s.mu.Lock()
+	cached, ok := s.store.views[key]
+	s.mu.Unlock()
+	if ok {
+		return cached.views, cached.complete, true, cached.resumed
+	}
+	var resumed bool
+	var decoded []decodedResult
+	var complete bool
+	if prior.matches(key) {
+		decoded, complete, resumed = prior.views, prior.complete, prior.resumed
+	} else {
+		decoded, complete = decodeEncodingsForScan(key.text, key.includeURL, key.minPrefix, decodeBudgetMode{inbound: key.inbound, reportWorkLimits: key.reportWorkLimits, knownCredit: key.knownCredit, knownResumed: &resumed}, nil)
+		if s.work != nil {
+			s.work.decodeBytes.Add(uint64(len(key.text)))
+			s.work.decodedViews.Add(uint64(len(decoded)))
+		}
+	}
+	s.mu.Lock()
+	s.store.retainDecode(key, decoded, complete)
+	cached, retained := s.store.views[key]
+	if retained {
+		cached.resumed = resumed
+		s.store.views[key] = cached
+	}
+	s.mu.Unlock()
+	if retained {
+		return cached.views, cached.complete, true, cached.resumed
+	}
+	return decoded, complete, false, resumed
+}
+
+func (s *sharedDecodes) matchDecoded(key decodedMatchKey, memo *decodingMemo) []TextDLPMatch {
+	filter := key.scanner.dlpPreFilter
+	if key.core {
+		filter = key.scanner.core.dlpPreFilter
+	}
+	if (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && filter.rejectsUnnormalizedLength(key.text) {
+		return nil
+	}
+	origText := key.text
+	isReceipt := memo != nil && memo.receiptDecodes == s
+	normFor := func(t string) string {
+		if isReceipt {
+			return s.normalizeReceipt(t)
+		}
+		return s.normalize(t)
+	}
+	var normalized string
+	if key.core {
+		// Core matching consumes only normalized bytes. Configured matching
+		// also consumes key.text as source context, and retains its exact key.
+		normalized = normFor(key.text)
+		key.text = normalized
+		key.normalizedCore = true
+	}
+	if isReceipt && len(key.text) <= maxShortDecodedMatchBytes {
+		sk := key.shortKey()
+		s.mu.Lock()
+		cached, ok := s.shortDecodedMatches[sk]
+		s.mu.Unlock()
+		if ok {
+			if isReceipt {
+				if normalized == "" {
+					normalized = normFor(origText)
+				}
+				if normalized != origText {
+					memo.reassemblyDerive(origText, normalized)
+				}
+			}
+			return slices.Clone(cached)
+		}
+		if !key.core {
+			normalized = normFor(origText)
+		}
+		if isReceipt && normalized != origText {
+			memo.reassemblyDerive(origText, normalized)
+		}
+		if !key.cardOnly && (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && !filter.admitsLength(normalized) {
+			s.retainShortDecodedMatches(sk, nil)
+			return nil
+		}
+		var lowered dlpLoweredBytes
+		if !key.cardOnly {
+			if len(normalized) <= maxShortDecodedMatchBytes {
+				lowered.add(normalized)
+			} else {
+				lowered = s.loweredFor(normalized)
+			}
+		}
+		if s.work != nil {
+			s.work.matchBytes.Add(uint64(len(normalized)))
+		}
+		var urlWork uint64
+		if memo != nil {
+			urlWork = memo.urlCardWork
+		}
+		matches := key.match(normalized, &lowered, memo)
+		if memo.terminalCanceled() || memo != nil && memo.urlCardWork != urlWork {
+			return slices.Clone(matches)
+		}
+		s.retainShortDecodedMatches(sk, matches)
+		return slices.Clone(matches)
+	}
+	cacheKey := key.cacheKey()
+	s.mu.Lock()
+	cached, ok := s.store.decodedMatches[cacheKey]
+	s.mu.Unlock()
+	if ok {
+		if isReceipt {
+			if normalized == "" {
+				normalized = normFor(origText)
+			}
+			if normalized != origText {
+				memo.reassemblyDerive(origText, normalized)
+			}
+		}
+		return slices.Clone(cached)
+	}
+	if !key.core {
+		normalized = normFor(origText)
+	}
+	if isReceipt && normalized != origText {
+		memo.reassemblyDerive(origText, normalized)
+	}
+	if !key.cardOnly && (!key.receiptCards || key.core || filter.minimumRunes <= carddlp.MinDigits) && !filter.admitsLength(normalized) {
+		s.mu.Lock()
+		s.store.retainDecodedMatchesAt(cacheKey, nil)
+		s.mu.Unlock()
+		return nil
+	}
+	var lowered dlpLoweredBytes
+	if !key.cardOnly {
+		lowered = s.loweredFor(normalized)
+	}
+	if s.work != nil {
+		s.work.matchBytes.Add(uint64(len(normalized)))
+	}
+	var urlWork uint64
+	if memo != nil {
+		urlWork = memo.urlCardWork
+	}
+	matches := key.match(normalized, &lowered, memo)
+	if memo.terminalCanceled() || memo != nil && memo.urlCardWork != urlWork {
+		return slices.Clone(matches)
+	}
+	s.mu.Lock()
+	s.store.retainDecodedMatchesAt(cacheKey, matches)
+	s.mu.Unlock()
+	return slices.Clone(matches)
+}
+
+func (s *sharedDecodes) normalizeReceipt(text string) string {
+	s.mu.Lock()
+	normalized, ok := s.receiptNormalized[text]
+	s.mu.Unlock()
+	if ok {
+		return normalized
+	}
+	normalized = normalize.ForDLP(text)
+	cost := len(text) + len(normalized) + 48
+	s.mu.Lock()
+	if existing, exists := s.receiptNormalized[text]; exists {
+		s.mu.Unlock()
+		return existing
+	}
+	if len(s.receiptNormalized) < maxDecodeCandidates*4 && cost <= maxDecodeTotalBytes-s.receiptNormBytes {
+		if s.receiptNormalized == nil {
+			s.receiptNormalized = make(map[string]string)
+		}
+		s.receiptNormalized[strings.Clone(text)] = normalized
+		s.receiptNormBytes += cost
+	}
+	s.mu.Unlock()
+	return normalized
+}
+
+func (s *sharedDecodes) retainShortDecodedMatches(sk shortDecodedMatchKey, matches []TextDLPMatch) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.shortDecodedMatches[sk]; ok {
+		return
+	}
+	cost := len(sk.text) + len(sk.encoding) + 64 + cap(matches)*textDLPMatchSize
+	for _, match := range matches[:cap(matches)] {
+		cost += len(match.span.ViewLabel)
+	}
+	if len(s.shortDecodedMatches) >= maxDecodeCandidates*4 || cost > maxDecodeTotalBytes-s.shortDecodedBytes {
+		return
+	}
+	if s.shortDecodedMatches == nil {
+		s.shortDecodedMatches = make(map[shortDecodedMatchKey][]TextDLPMatch)
+	}
+	sk.text = strings.Clone(sk.text)
+	s.shortDecodedMatches[sk] = matches
+	s.shortDecodedBytes += cost
+}
+
+func (s *sharedDecodes) hasSeedCleanSeg(seg string, minWords int, verifyChecksum bool) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.seedCleanSeg[seedCleanSegKey{seg: seg, minWords: minWords, verifyChecksum: verifyChecksum}]
+	s.mu.Unlock()
+	return ok
+}
+
+func (s *sharedDecodes) addSeedCleanSeg(seg string, minWords int, verifyChecksum bool) {
+	if s == nil || len(seg) > maxShortDecodedMatchBytes*4 {
+		return
+	}
+	key := seedCleanSegKey{seg: seg, minWords: minWords, verifyChecksum: verifyChecksum}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seedCleanSeg[key]; ok {
+		return
+	}
+	cost := len(seg) + 48
+	if len(s.seedCleanSeg) >= maxDecodeCandidates*4 || cost > maxDecodeTotalBytes-s.seedCleanBytes {
+		return
+	}
+	if s.seedCleanSeg == nil {
+		s.seedCleanSeg = make(map[seedCleanSegKey]struct{})
+	}
+	key.seg = strings.Clone(seg)
+	s.seedCleanSeg[key] = struct{}{}
+	s.seedCleanBytes += cost
+}
+
+var loweredViewSize = int(reflect.TypeFor[dlpLoweredBytes]().Size())
+
+// Return a value copy so releasing/recycling a message's store cannot mutate
+// the byte summary an in-flight matcher is using.
+func (s *sharedDecodes) loweredFor(text string) dlpLoweredBytes {
+	s.mu.Lock()
+	if index, ok := s.lowered[text]; ok {
+		value := s.loweredValues[index]
+		s.mu.Unlock()
+		return value
+	}
+	s.mu.Unlock()
+	var value dlpLoweredBytes
+	value.add(text)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index, ok := s.lowered[text]; ok {
+		return s.loweredValues[index]
+	}
+	capacity := cap(s.loweredValues)
+	if len(s.loweredValues) == capacity {
+		capacity = min(maxDecodeCandidates, max(1, 2*capacity))
+	}
+	if len(s.loweredValues) >= maxDecodeCandidates || len(text) > maxDecodeTotalBytes-s.loweredBytes-capacity*loweredViewSize {
+		return value
+	}
+	cost := len(text) + (capacity-cap(s.loweredValues))*loweredViewSize
+	if cost > s.store.generalRetentionRemaining() {
+		return value
+	}
+	if s.lowered == nil {
+		s.lowered = make(map[string]int)
+	}
+	if capacity > cap(s.loweredValues) {
+		values := make([]dlpLoweredBytes, len(s.loweredValues), capacity)
+		copy(values, s.loweredValues)
+		s.loweredValues = values
+	}
+	s.lowered[strings.Clone(text)] = len(s.loweredValues)
+	s.loweredValues = append(s.loweredValues, value)
+	s.loweredBytes += len(text)
+	s.store.retainedBytes += cost
+	return value
+}
+
+func (s *sharedDecodes) normalize(text string) string {
+	s.mu.Lock()
+	normalized, ok := s.store.normalized[text]
+	s.mu.Unlock()
+	if ok {
+		return normalized
+	}
+	if s.work != nil {
+		s.work.normalizeBytes.Add(uint64(len(text)))
+	}
+	normalized = normalize.ForDLP(text)
+	s.mu.Lock()
+	s.store.retainNormalized(text, normalized)
+	if cached, retained := s.store.normalized[text]; retained {
+		normalized = cached
+	}
+	s.mu.Unlock()
+	return normalized
+}
+
+type memoDecode struct {
+	resumed  bool
+	views    []decodedResult
+	complete bool
+	sources  *keywordDecodeSources
+}
+
+// markIncomplete records a bound reached outside the fixpoint decoder. A nil
+// memo has no scan to mark; callers that need the signal pass a memo.
+func (m *decodingMemo) markIncomplete() {
+	if m != nil {
+		m.incomplete = true
+	}
+}
+
+// decodeRunFeedsReassembly reports whether this decode's views still need
+// reassembly. A resumed known-prefix walk that finishes has spent the
+// candidate cap and then completed on transferred slots, so the cap refusal
+// is gone and those views have to be inspected. An unfinished resume keeps
+// the refusal, which already decides the scan.
+func decodeRunFeedsReassembly(complete, inbound, resumed bool) bool {
+	return (complete || inbound) && (!resumed || complete)
+}
+
+// inspectionIncomplete reports whether any bound in this scan returned a
+// partial result.
+func (m *decodingMemo) inspectionIncomplete() bool {
+	return m != nil && m.incomplete
+}
+
+// decodeHTML is decodeHTMLEntities that records a chain left undecoded at the
+// pass limit.
+func (m *decodingMemo) decodeHTML(text string) string {
+	decoded, converged := decodeHTMLEntitiesChecked(text)
+	decoded = m.rememberGraphTransform(text, decoded, assembledPayloadHTML)
+	m.reassemblyDerive(text, decoded)
+	if !converged {
+		m.markIncomplete()
+	}
+	return decoded
+}
+
+func (m *decodingMemo) decode(text string, includeURL bool) []decodedResult {
+	if m != nil && m.minimumDecodedBytes > 0 && !cardDecodeMayFit(text, m.minimumDecodedBytes) {
+		return nil
+	}
+	return m.decodeMode(text, includeURL, 0)
+}
+
+func (m *decodingMemo) decodeKnownSecret(text string, minimum int) []decodedResult {
+	return m.decodeMode(text, true, minimum)
+}
+
+// The two required walks each had maxDecodeCandidates slots. Transfer only
+// unused base slots to its paired prefix walk, without adding work capacity
+// or changing the separate recursive byte allowances. An earlier incomplete
+// scan cannot lend credit and is never cleared by the continuation.
+func (m *decodingMemo) decodeKnownSecretWithBase(text string, minimum int, base []decodedResult) []decodedResult {
+	return m.decodeKnownSecretRun(text, minimum, base, nil)
+}
+
+// decodeKnownSecretRun is decodeKnownSecretWithBase that can replay an
+// earlier run of the same key; see decodedRun.
+func (m *decodingMemo) decodeKnownSecretRun(text string, minimum int, base []decodedResult, run *decodedRun) []decodedResult {
+	credit := 0
+	// Keyword provenance has its own maxDecodeCandidates node budget. The
+	// prefix continuation does not carry that source graph, so transferring
+	// slots would clear a refusal without inspecting required source context.
+	if m != nil && !m.inbound && !m.incomplete && !m.keywordMode {
+		credit = max(0, maxDecodeCandidates-len(base))
+	}
+	return m.decodeRun(text, true, minimum, credit, run)
+}
+
+func (m *decodingMemo) decodeMode(text string, includeURL bool, minPrefix int) []decodedResult {
+	return m.decodeModeWithCredit(text, includeURL, minPrefix, 0)
+}
+
+func (m *decodingMemo) decodeModeWithCredit(text string, includeURL bool, minPrefix, credit int) []decodedResult {
+	return m.decodeRun(text, includeURL, minPrefix, credit, nil)
+}
+
+// decodedRun is one caller's result of an ordinary memo decode. A caller that
+// needs the same decode again inside one scan hands it back through
+// decodeAgain instead of holding a separate cache: the memo then performs the
+// repeated call's own bookkeeping (incomplete flag, retention attempt and
+// reassembly observation) and skips only the recomputation. A run whose key
+// no longer matches the memo's current direction or accounting is ignored.
+type decodedRun struct {
+	key      decodingMemoKey
+	views    []decodedResult
+	complete bool
+	resumed  bool
+	set      bool
+}
+
+func (r *decodedRun) matches(key decodingMemoKey) bool {
+	return r != nil && r.set && r.key == key
+}
+
+func (r *decodedRun) record(key decodingMemoKey, views []decodedResult, complete, resumed bool) {
+	if r != nil {
+		*r = decodedRun{key: key, views: views, complete: complete, resumed: resumed, set: true}
+	}
+}
+
+// decodeOnce is decode(text, true) that also returns the run for a later
+// decodeAgain.
+func (m *decodingMemo) decodeOnce(text string) ([]decodedResult, decodedRun) {
+	var run decodedRun
+	views := m.decodeRun(text, true, 0, 0, &run)
+	return views, run
+}
+
+// decodeAgain returns exactly what decode(text, true) returns now.
+func (m *decodingMemo) decodeAgain(text string, run decodedRun) []decodedResult {
+	return m.decodeRun(text, true, 0, 0, &run)
+}
+
+func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit int, run *decodedRun) []decodedResult {
+	// A prior run is consumed once; record replaces it with this call's run.
+	prior := decodedRun{}
+	if run != nil {
+		prior = *run
+		run.set = false
+	}
+	var mode decodeBudgetMode
+	if m != nil {
+		// Card-only outbound passes retain inbound accounting, but their work
+		// stops must not create a new outbound refusal. The enclosing text scan
+		// owns direction; standalone decode memos use their explicit inbound bit.
+		mode = decodeBudgetMode{inbound: m.inbound, reportWorkLimits: m.inbound && !m.urlAccounting && (m.reassemblyPlan == nil || m.reassemblyInbound)}
+		if minPrefix > 0 && !m.inbound {
+			mode.knownCredit = max(0, min(credit, maxDecodeCandidates))
+		}
+	}
+	if m != nil && m.keywordMode && minPrefix == 0 {
+		key := decodingMemoKey{text: text, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, keyword: true, reportWorkLimits: mode.reportWorkLimits}
+		if cached, ok := m.views[key]; ok {
+			if cached.sources != nil {
+				cached.sources.bindParents(text, m.keywordSources[text])
+			}
+			if !cached.complete {
+				m.incomplete = true
+			}
+			if decodeRunFeedsReassembly(cached.complete, m.inbound, cached.resumed) && m.textualView(text) && !m.isTextRoot(text) {
+				m.observeDecodedRecipe(key, cached.views, true)
+			}
+			return cached.views
+		}
+		sources := newKeywordDecodeSources(text)
+		sources.budget = m.keywordBudgetForScan()
+		if parents := m.keywordSources[text]; len(parents) > 0 {
+			sources.bindParents(text, parents)
+		}
+		views, complete := decodeEncodingsForScan(text, includeURL, minPrefix, mode, sources)
+		m.retainDecode(key, views, complete)
+		if cached, ok := m.views[key]; ok {
+			cached.sources = sources
+			m.views[key] = cached
+		}
+		if m.keywordSources == nil {
+			m.keywordSources = make(map[string][]*keywordDecodeSource)
+		}
+		for _, d := range views {
+			if d.source != nil {
+				m.keywordSources[d.text] = append(m.keywordSources[d.text], d.source)
+				if normalized := m.normalizeUntracked(d.text); normalized != d.text {
+					m.keywordSources[normalized] = append(m.keywordSources[normalized], d.source)
+				}
+			}
+		}
+		m.incomplete = m.incomplete || !complete
+		if complete || m.inbound {
+			_, retained := m.views[key]
+			m.observeDecodedRecipe(key, views, retained)
+		}
+		return views
+	}
+	if m == nil {
+		decoded, _ := decodeEncodingsFixpointMode(text, includeURL, minPrefix)
+		return decoded
+	}
+	key := decodingMemoKey{text: text, includeURL: includeURL, minPrefix: minPrefix, knownCredit: mode.knownCredit, inbound: m.inbound, reportWorkLimits: mode.reportWorkLimits}
+	if m.shared != nil {
+		decoded, complete, retained, resumed := m.shared.decodeDetailedAfter(key, &prior)
+		run.record(key, decoded, complete, resumed)
+		if !complete {
+			m.incomplete = true
+		}
+		if decodeRunFeedsReassembly(complete, m.inbound, resumed) {
+			kind, _ := m.viewKind(text)
+			previous, observed := m.reassemblyDecoded[key]
+			if !observed || !previous.textual() && kind.textual() {
+				m.observeDecodedRecipe(key, decoded, retained)
+				if m.replayPayload(text) == nil && (observed || len(m.reassemblyDecoded) < maxDecodeCandidates && len(text) <= maxDecodeTotalBytes-m.reassemblyDecodedBytes) {
+					if m.reassemblyDecoded == nil {
+						m.reassemblyDecoded = make(map[decodingMemoKey]assembledViewKind)
+					}
+					m.reassemblyDecoded[key] = kind
+					if !observed {
+						m.reassemblyDecodedBytes += len(text)
+					}
+				}
+			}
+		}
+		return decoded
+	}
+	if cached, ok := m.views[key]; ok {
+		run.record(key, cached.views, cached.complete, cached.resumed)
+		if !cached.complete {
+			m.incomplete = true
+		}
+		if decodeRunFeedsReassembly(cached.complete, m.inbound, cached.resumed) && m.textualView(text) && !m.isTextRoot(text) {
+			m.observeDecodedRecipe(key, cached.views, true)
+		}
+		return cached.views
+	}
+	var resumed bool
+	var decoded []decodedResult
+	var complete bool
+	if prior.matches(key) {
+		decoded, complete, resumed = prior.views, prior.complete, prior.resumed
+	} else if m.receiptDecodes != nil {
+		decoded, complete, _, resumed = m.receiptDecodes.decodeDetailed(key)
+	} else {
+		mode.knownResumed = &resumed
+		decoded, complete = decodeEncodingsForScan(text, includeURL, minPrefix, mode, nil)
+	}
+	run.record(key, decoded, complete, resumed)
+	if !complete {
+		m.incomplete = true
+	}
+	m.retainDecode(key, decoded, complete)
+	if cached, ok := m.views[key]; ok {
+		cached.resumed = resumed
+		m.views[key] = cached
+	}
+	_, retained := m.views[key]
+	// An unfinished resume keeps the candidate-cap refusal, which already
+	// decides this scan. A resume that finishes has cleared that refusal, so
+	// its views join reassembly. Inbound keeps its partial-view contract.
+	if decodeRunFeedsReassembly(complete, m.inbound, resumed) {
+		m.observeDecodedRecipe(key, decoded, retained)
+	}
+	return decoded
+}
+
+func (m *decodingMemo) retainDecode(key decodingMemoKey, decoded []decodedResult, complete bool) {
+	// Two scans sharing a store can both miss a key and both retain it. The
+	// map keeps one entry, so only the first may charge the budget.
+	if _, ok := m.views[key]; ok {
+		return
+	}
+	if key.text == "" || len(m.views)+len(m.normalized) >= maxDecodeCandidates {
+		return
+	}
+	remaining := m.generalRetentionRemaining()
+	cost := len(key.text)
+	if cost > remaining {
+		return
+	}
+	for _, view := range decoded {
+		if len(view.text) > remaining-cost {
+			return
+		}
+		cost += len(view.text)
+	}
+	if m.views == nil {
+		m.views = make(map[decodingMemoKey]memoDecode)
+	}
+	m.views[key] = memoDecode{views: decoded, complete: complete}
+	m.retainedBytes += cost
+}
+
+// normalizationRun borrows one pure transform during a synchronous pair of
+// pattern checks. It owns no graph and never enters a retained memo or cache.
+type normalizationRun struct {
+	source, normalized string
+	lowered            dlpLoweredBytes
+	folded             asciiFoldedInput
+	set, loweredReady  bool
+}
+
+// normalize preserves each call's exact input and normalization depth. A
+// normalized output is not treated as already normalized on a later call.
+func (m *decodingMemo) normalize(text string) string {
+	return m.normalizeWithRun(text, nil)
+}
+
+// normalizeWithRun repeats retention and ancestry bookkeeping even when the
+// exact same source's pure normalization is already available to this caller.
+func (m *decodingMemo) normalizeWithRun(text string, run *normalizationRun) string {
+	var normalized string
+	if run != nil && run.set && run.source == text && (m == nil || m.shared == nil) {
+		normalized = run.normalized
+		if m != nil {
+			m.retainNormalized(text, normalized)
+		}
+	} else {
+		normalized = m.normalizeUntracked(text)
+		if run != nil {
+			*run = normalizationRun{source: text, normalized: normalized, set: true}
+		}
+	}
+	if m != nil {
+		if m.cardText || !m.normalizedRetained(text) {
+			operation := assembledPayloadNormalize
+			if m.cardText {
+				operation = assembledPayloadCardNormalize
+			}
+			m.replayTransformUnretained(text, normalized, operation)
+		}
+		m.reassemblyDerive(text, normalized)
+	}
+	return normalized
+}
+
+// normalizeUntracked records no terminal ancestry. A decoded view's kind is
+// set only after its decode completes; deriving before then would give a
+// decoder view's normalization the text kind.
+func (m *decodingMemo) normalizeUntracked(text string) string {
+	if m != nil && m.cardText {
+		return normalize.ForCardText(text)
+	}
+	if m == nil {
+		return normalize.ForDLP(text)
+	}
+	if m.shared != nil {
+		return m.shared.normalize(text)
+	}
+	if m.receiptDecodes != nil {
+		return m.receiptDecodes.normalizeReceipt(text)
+	}
+	if normalized, ok := m.normalized[text]; ok {
+		return normalized
+	}
+	normalized := normalize.ForDLP(text)
+	m.retainNormalized(text, normalized)
+	return normalized
+}
+
+func (m *decodingMemo) retainNormalized(text, normalized string) {
+	if _, ok := m.normalized[text]; ok {
+		return
+	}
+	if text == "" || len(m.views)+len(m.normalized) >= maxDecodeCandidates {
+		return
+	}
+	remaining := m.generalRetentionRemaining()
+	if len(text) > remaining || len(normalized) > remaining-len(text) {
+		return
+	}
+	if m.normalized == nil {
+		if m.receiptCards {
+			m.normalized, _ = receiptNormalizedPool.Get().(map[string]string)
+		}
+		if m.normalized == nil {
+			m.normalized = make(map[string]string)
+		}
+	}
+	m.normalized[text] = normalized
+	m.retainedBytes += len(text) + len(normalized)
+}
+
+// matchDecoded runs the configured patterns over a decoded candidate, and
+// matchDecodedCore the core floor. The fixpoint walk and per-segment decoding
+// often reach the same candidate more than once in one scan (padded and raw
+// base64 of the same bytes, the same segment in several views); every repeat
+// returns the first call's matches, in the same order and multiplicity, as a
+// fresh slice the caller may filter.
+func (m *decodingMemo) matchDecoded(sc *Scanner, text, encoding string) []TextDLPMatch {
+	return m.matchDecodedKey(decodedMatchKey{scanner: sc, text: text, encoding: encoding})
+}
+
+// matchDecodedFor returns patterns.selectMatches of matchDecoded. A card-only
+// scan reuses a cached result for every configured pattern when one exists,
+// and otherwise runs only the card rules: the same rules, in the same order,
+// select the same matches.
+func (m *decodingMemo) matchDecodedFor(sc *Scanner, text, encoding string, patterns textDLPPatternSet) []TextDLPMatch {
+	return m.matchDecodedForWithNormalization(sc, text, encoding, patterns, nil)
+}
+
+func (m *decodingMemo) matchDecodedForWithNormalization(sc *Scanner, text, encoding string, patterns textDLPPatternSet, run *normalizationRun) []TextDLPMatch {
+	full := decodedMatchKey{scanner: sc, text: text, encoding: encoding, cardSource: m != nil && m.cardSource}
+	if patterns != textDLPCardPatterns {
+		return patterns.selectMatches(m.matchDecodedKeyWithNormalization(full, run))
+	}
+	if cached, ok := m.cachedDecodedMatches(full); ok && !m.keywordMode && !m.cardText {
+		return patterns.selectMatches(cached)
+	}
+	card := full
+	card.cardOnly = true
+	return patterns.selectMatches(m.matchDecodedKeyWithNormalization(card, run))
+}
+
+// cachedDecodedMatches returns a copy of a retained result without computing.
+func (m *decodingMemo) cachedDecodedMatches(key decodedMatchKey) ([]TextDLPMatch, bool) {
+	if m == nil {
+		return nil, false
+	}
+	cacheKey := key.cacheKey()
+	if m.shared != nil {
+		m.shared.mu.Lock()
+		defer m.shared.mu.Unlock()
+		cached, ok := m.shared.store.decodedMatches[cacheKey]
+		return slices.Clone(cached), ok
+	}
+	cached, ok := m.decodedMatches[cacheKey]
+	return slices.Clone(cached), ok
+}
+
+func (m *decodingMemo) matchDecodedCore(sc *Scanner, text, encoding string) []TextDLPMatch {
+	return m.matchDecodedKey(decodedMatchKey{scanner: sc, text: text, encoding: encoding, core: true})
+}
+
+func (m *decodingMemo) matchDecodedKey(key decodedMatchKey) []TextDLPMatch {
+	return m.matchDecodedKeyWithNormalization(key, nil)
+}
+
+func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run *normalizationRun) []TextDLPMatch {
+	key.cardSource = !key.core && m != nil && m.cardSource
+	if key.cardOnly {
+		var normalized string
+		if m != nil && m.cardText {
+			normalized = m.normalizeWithRun(key.text, nil)
+		} else {
+			normalized = normalize.ForCardText(key.text)
+		}
+		var lowered dlpLoweredBytes
+		lowered.add(normalized)
+		return key.match(normalized, &lowered, m)
+	}
+
+	if m != nil && m.keywordMode && !key.core {
+		normalized := m.normalizeWithRun(key.text, run)
+		var lowered dlpLoweredBytes
+		lowered.add(normalized)
+		patterns := textDLPAllPatterns
+		if key.cardOnly {
+			patterns = textDLPCardPatterns
+		}
+		return key.scanner.matchDLPPatternsLoweredWithDecodes(normalized, key.encoding, key.text, &lowered, patterns, m)
+	}
+	if m == nil {
+		normalized := normalize.ForDLP(key.text)
+		var lowered dlpLoweredBytes
+		lowered.add(normalized)
+		return key.match(normalized, &lowered, nil)
+	}
+	if m.shared != nil {
+		return m.shared.matchDecoded(key, m)
+	}
+	if m.receiptDecodes != nil {
+		key.receiptCards = m.receiptCards
+		return m.receiptDecodes.matchDecoded(key, m)
+	}
+	cacheKey := key.cacheKey()
+	if cached, ok := m.decodedMatches[cacheKey]; ok {
+		return slices.Clone(cached)
+	}
+	normalized := m.normalizeWithRun(key.text, run)
+	var lowered dlpLoweredBytes
+	if run != nil {
+		if !run.loweredReady {
+			run.lowered.add(normalized)
+			run.lowered.preparedASCII = &run.folded
+			run.loweredReady = true
+		}
+		lowered = run.lowered
+	} else {
+		lowered.add(normalized)
+	}
+	urlWork := m.urlCardWork
+	matches := key.match(normalized, &lowered, m)
+	if m.terminalCanceled() || m.urlCardWork != urlWork {
+		return matches
+	}
+	m.retainDecodedMatchesAt(cacheKey, matches)
+	return slices.Clone(matches)
+}
+
+// textDLPMatchSize is the storage one retained match slot takes in its slice.
+// Rule strings are shared with the scanner. Generated view labels are charged
+// separately when retaining results.
+var textDLPMatchSize = int(reflect.TypeFor[TextDLPMatch]().Size())
+
+// decodedMatchReserve is the part of the scan's existing retention allowance
+// that only pattern results may fill. Every entry's key has a fixed charge, so
+// a full table of match-free results fits in it; whole-message transforms
+// retained for reassembly can no longer starve the table. Results with matches
+// charge their slots and labels on top and may also draw on the rest of the
+// allowance. The allowance itself is unchanged: other retention sees the
+// reserve as already spent until the results use it. As for every retained
+// map in this memo, the charge counts entry contents, not the map's own
+// runtime storage, which the entry limit bounds.
+// Candidates shorter than decodedMatchMinRetain may fill only half of the
+// table's existing entry limit, keeping the rest for long candidates whose
+// repeated matching costs far more. A result never depends on whether it was
+// retained.
+const decodedMatchMinRetain = 256
+
+var decodedMatchReserve = maxDecodeCandidates * (decodedMatchEntrySize + 32)
+
+// generalRetentionRemaining is what non-result retention may still charge.
+func (m *decodingMemo) generalRetentionRemaining() int {
+	return maxDecodeTotalBytes - m.retainedBytes - max(0, decodedMatchReserve-m.decodedMatchesBytes)
+}
+
+func (m *decodingMemo) retainDecodedMatches(key decodedMatchKey, matches []TextDLPMatch) {
+	m.retainDecodedMatchesAt(key.cacheKey(), matches)
+}
+
+func (m *decodingMemo) retainDecodedMatchesAt(key decodedMatchCacheKey, matches []TextDLPMatch) {
+	if _, ok := m.decodedMatches[key]; ok {
+		return
+	}
+	// The retained slice holds its whole backing array, spare capacity included.
+	cost := decodedMatchEntrySize + len(key.encoding) + cap(matches)*textDLPMatchSize
+	for _, match := range matches[:cap(matches)] {
+		cost += len(match.span.ViewLabel)
+	}
+	if key.length == 0 || key.length < decodedMatchMinRetain && len(m.decodedMatches) >= maxDecodeCandidates/2 || len(m.decodedMatches) >= maxDecodeCandidates || cost > maxDecodeTotalBytes-m.decodedMatchesBytes || cost > maxDecodeTotalBytes-m.retainedBytes {
+		return
+	}
+	if m.decodedMatches == nil {
+		if m.receiptCards {
+			m.decodedMatches, _ = receiptDecodedMatchesPool.Get().(map[decodedMatchCacheKey][]TextDLPMatch)
+		}
+		if m.decodedMatches == nil {
+			m.decodedMatches = make(map[decodedMatchCacheKey][]TextDLPMatch)
+		}
+	}
+	m.decodedMatches[key] = matches
+	m.decodedMatchesBytes += cost
+	m.retainedBytes += cost
+}
+
+func (m *decodingMemo) keywordBudgetForScan() *keywordWorkBudget {
+	if m.keywordBudget == nil {
+		m.keywordBudget = &keywordWorkBudget{}
+	}
+	return m.keywordBudget
+}
+
+// Binary codecs in the text fixpoint emit at most six bits per source byte
+// (RFC 4648). Textual escapes and Unicode transformations retain their normal
+// walk; this screen applies only to short ASCII binary carriers. Raw card
+// matching runs separately, before any decoding.
+func cardDecodeMayFit(text string, minimum int) bool {
+	if len(text) >= (minimum*8+5)/6 || strings.ContainsAny(text, "%+&\\=") {
+		return true
+	}
+	for i := range len(text) {
+		if text[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// receiptGrammarMatch reuses the context-independent result of matching one
+// immutable shape against an exact decoded window. The caller still derives
+// the window and runs the admission, lane, and allowance logic for its own
+// candidate. A cache miss (including one caused by the bound) uses the same
+// grammar evaluation.
+func (s *sharedDecodes) receiptGrammarMatch(shape *assembledShape, data []byte) bool {
+	if s == nil {
+		return shape.matchGrammar(data)
+	}
+	s.mu.Lock()
+	result, ok := s.receiptGrammar[shape][string(data)]
+	s.mu.Unlock()
+	if ok {
+		return result
+	}
+	result = shape.matchGrammar(data)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	const entryOverhead = 32
+	cost := len(data) + entryOverhead
+	if cost <= maxDecodeTotalBytes-s.receiptGrammarBytes {
+		if s.receiptGrammar == nil {
+			s.receiptGrammar = make(map[*assembledShape]map[string]bool)
+		}
+		table := s.receiptGrammar[shape]
+		if table == nil {
+			table = make(map[string]bool)
+			s.receiptGrammar[shape] = table
+		}
+		if _, ok := table[string(data)]; !ok {
+			table[string(data)] = result
+			s.receiptGrammarBytes += cost
+		}
+	}
+	return result
+}

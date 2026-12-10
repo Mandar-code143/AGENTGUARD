@@ -1,0 +1,619 @@
+name: Verifiers
+
+# Gates the reference verifiers and browser WASM chain parity harness.
+# The Go conformance suite under sdk/conformance/ is already gated by the
+# existing CI workflow's `test (1.26)` and `test (1.27)` aggregate jobs. This
+# file adds matching CI coverage for the other verifier implementations.
+# Regressions fail at the PR stage instead of merging silently.
+#
+# Security note: run steps do not interpolate pull request text. The source
+# drift job accepts github.event.before only after it matches a commit id.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'go.mod'
+      - 'go.sum'
+      - 'go.work'
+      - 'go.work.sum'
+      - 'cmd/pipelock/**'
+      - 'cmd/pipelock-verifier/**'
+      - 'cmd/pipelock-verifier-wasm/**'
+      - 'configs/**'
+      - 'deploy/wasm-verify/**'
+      - 'Makefile'
+      - 'internal/**'
+      - 'docs/specs/**'
+      - 'sdk/verifiers/**'
+      - 'sdk/audit-packet/**'
+      - 'sdk/receipt-v3/**'
+      - 'sdk/conformance/**'
+      - 'release/verifier-installers.json'
+      - 'scripts/release-verifier-install-gate.sh'
+      - 'scripts/release-verifier-install-gate-lib.sh'
+      - '.github/workflows/verifiers.yaml'
+  pull_request:
+    paths:
+      - 'go.mod'
+      - 'go.sum'
+      - 'go.work'
+      - 'go.work.sum'
+      - 'cmd/pipelock/**'
+      - 'cmd/pipelock-verifier/**'
+      - 'cmd/pipelock-verifier-wasm/**'
+      - 'configs/**'
+      - 'deploy/wasm-verify/**'
+      - 'Makefile'
+      - 'internal/**'
+      - 'docs/specs/**'
+      - 'sdk/verifiers/**'
+      - 'sdk/audit-packet/**'
+      - 'sdk/receipt-v3/**'
+      - 'sdk/conformance/**'
+      - 'release/verifier-installers.json'
+      - 'scripts/release-verifier-install-gate.sh'
+      - 'scripts/release-verifier-install-gate-lib.sh'
+      - '.github/workflows/verifiers.yaml'
+
+concurrency:
+  group: verifiers-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  wasm-parity:
+    name: WASM verifier parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pipelock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: Run WASM verifier parity harness
+        run: make test-wasm-verifier
+
+  typescript:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Retain the published engine floor until a verifier release raises it.
+          - node: '20'
+            name: TypeScript verifier (Node 20 compatibility)
+          - node: '22'
+            name: TypeScript verifier
+          - node: '24'
+            name: TypeScript verifier (Node 24)
+    defaults:
+      run:
+        working-directory: sdk/verifiers/ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+          cache-dependency-path: sdk/verifiers/ts/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Format check
+        run: npm run format:check
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      # Regression guard for the publish path: assert the npm tarball actually
+      # contains the CLI entrypoint and the bundled Audit Packet v0 schema, so a
+      # consumer's `npm install` yields a working offline verifier.
+      - name: Verify npm package contents
+        run: |
+          npm pack --dry-run --json > pack-manifest.json
+          node -e "const pkg=require('./package.json'); const m=require('./pack-manifest.json')[0].files.map(f=>f.path); for (const need of ['dist/src/cli.js','dist/src/v0.schema.json']) { if(!m.includes(need)){ console.error('MISSING from npm package:',need); process.exit(1);} } if(pkg.bin?.['pipelock-verifier-ts']!=='dist/src/cli.js'){ console.error('bad bin mapping (npm strips a leading ./):',JSON.stringify(pkg.bin)); process.exit(1);} console.log('npm package contains CLI + bundled schema + valid bin');"
+          rm -f pack-manifest.json
+
+  typescript-macos:
+    name: TypeScript directory paths (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk/verifiers/ts
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: sdk/verifiers/ts/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify directory paths on a case-insensitive volume
+        run: |
+          npm run build
+          node --test dist/tests/pinned-directory.test.js
+        env:
+          PIPELOCK_REQUIRE_CASE_ALIAS: '1'
+
+  rust:
+    name: Rust verifier
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sdk/verifiers/rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # Rust 1.95.0 is the verifier's pinned CI toolchain. Use the same version
+      # locally for consistent rustfmt and clippy results. Review toolchain updates
+      # with the verifier tests and cross-language conformance checks.
+      - name: Set up Rust 1.95.0 + rustfmt + clippy
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.95.0
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk/verifiers/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sdk/verifiers/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # The crate embeds the Audit Packet v0 schema at compile time and must be
+      # self-contained for `cargo publish` (cargo only packages files inside the
+      # crate root). The schema is therefore vendored at sdk/verifiers/rust/
+      # audit-packet-v0.json. Fail if it drifts from the canonical source so the
+      # published crate can never verify against a stale schema.
+      - name: Schema vendor drift guard
+        run: |
+          if ! cmp -s audit-packet-v0.json ../../audit-packet/v0.json; then
+            echo "::error::sdk/verifiers/rust/audit-packet-v0.json drifted from sdk/audit-packet/v0.json"
+            echo "Re-vendor with: cp sdk/audit-packet/v0.json sdk/verifiers/rust/audit-packet-v0.json"
+            diff -u ../../audit-packet/v0.json audit-packet-v0.json || true
+            exit 1
+          fi
+
+      - name: cargo fmt
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --release
+
+      - name: cargo build
+        run: cargo build --release
+
+      # Regression guard for the publish path: `cargo package` builds the crate
+      # from the packaged tarball in isolation, proving it is self-contained for
+      # `cargo install` (would have caught the out-of-crate schema include_str!).
+      - name: cargo package (verify crate is publishable + self-contained)
+        run: cargo package --locked
+
+  # Cross-language conformance gate: builds all four reference verifiers (Go,
+  # TypeScript, Rust, Python) and runs them over the vendored conformance corpus
+  # under sdk/conformance/testdata/corpus, failing if they disagree on any
+  # single-receipt fixture (a cross-language differential) or diverge from the
+  # fixture's expected verdict outside the documented policy carve-outs. It also
+  # guards the vendored corpus against drift from the agent-egress-bench master.
+  #
+  # The corpus master lives in agent-egress-bench and the Python verifier lives
+  # in pipelock-verify-python; both are public and checked out here at pinned
+  # commits. For coordinated corpus/verifier changes, land those repos first,
+  # then bump these refs deliberately in the pipelock PR.
+  conformance:
+    name: Cross-language conformance gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout pipelock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout agent-egress-bench (corpus master)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pipelab-org/agent-egress-bench
+          ref: 38e7f88a8449e2f2cb7b46c7560d925cdc891248
+          path: _aeb
+          persist-credentials: false
+
+      - name: Checkout pipelock-verify-python (Python verifier)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: pipelab-org/pipelock-verify-python
+          ref: 4f11c3e22c81a591bacfec752866b27f0deb5917
+          path: _pyverify
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: sdk/verifiers/ts/package-lock.json
+
+      - name: Set up Rust 1.95.0
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Drift guard (vendored corpus vs agent-egress-bench master)
+        run: AEB_LOCAL="$GITHUB_WORKSPACE/_aeb" bash sdk/conformance/check-corpus-drift.sh
+
+      - name: Build Go verifier
+        run: go build -o "$RUNNER_TEMP/pipelock" ./cmd/pipelock
+
+      - name: Build Go provenance verifier
+        run: go build -o "$RUNNER_TEMP/pipelock-verifier" ./cmd/pipelock-verifier
+
+      - name: Build TypeScript verifier
+        working-directory: sdk/verifiers/ts
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Rust verifier
+        working-directory: sdk/verifiers/rust
+        run: cargo build --release
+
+      - name: Install Python verifier dependencies (hash-pinned)
+        # Scorecard Pinned-Dependencies: every dependency installed here is
+        # locked with --require-hashes. The verifier package itself is NOT
+        # pip-installed: a local `pip install .` cannot be hash-pinned, so
+        # Scorecard flags it on every run regardless of --no-deps. Instead the
+        # pure-Python package is run from its pinned checkout via PYTHONPATH in
+        # the conformance gate below, so no unpinned install command ever runs.
+        run: pip install --require-hashes -r "$GITHUB_WORKSPACE/sdk/conformance/pyverify-requirements.txt"
+
+      - name: Test secret-egress conformance gate mechanics
+        run: python3 -m unittest discover -s sdk/conformance -p 'test_secret_egress_gate.py'
+
+      - name: Run cross-language conformance gate
+        env:
+          GO_VERIFY: ${{ runner.temp }}/pipelock verify-receipt
+          # The standalone verifier already supports typed v2 receipt files;
+          # preserve the main CLI's existing single-v1-receipt legacy lane.
+          SECRET_EGRESS_GO_VERIFY: ${{ runner.temp }}/pipelock-verifier receipt --json
+          TS_VERIFY: node ${{ github.workspace }}/sdk/verifiers/ts/dist/src/cli.js receipt
+          RUST_VERIFY: ${{ github.workspace }}/sdk/verifiers/rust/target/release/pipelock-verifier-rs receipt
+          # -P keeps the repo root off sys.path so only the pinned checkout is used.
+          PY_VERIFY: python -P -m pipelock_verify
+          # New fixture-only kinds use the in-repo Python reference; preserve
+          # the separately pinned published verifier's legacy corpus gate.
+          SECRET_EGRESS_PY_VERIFY: python -P -m pipelock_aarp_verify receipt
+          # Run the verifier from its pinned checkout without installing it.
+          PYTHONPATH: ${{ github.workspace }}/_pyverify:${{ github.workspace }}/sdk/verifiers/python/src
+          GO_PROVENANCE: ${{ runner.temp }}/pipelock-verifier provenance
+          TS_PROVENANCE: node ${{ github.workspace }}/sdk/verifiers/ts/dist/src/cli.js provenance
+          RUST_PROVENANCE: ${{ github.workspace }}/sdk/verifiers/rust/target/release/pipelock-verifier-rs provenance
+          PY_PROVENANCE: python -P -m pipelock_aarp_verify provenance
+        run: bash sdk/conformance/corpus-gate.sh
+
+  receipt-v3:
+    name: Receipt v3 installed-verifier conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: sdk/verifiers/ts/package-lock.json
+
+      - name: Set up Rust 1.95.0
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Build Go and browser verifiers
+        run: |
+          go build -o "$RUNNER_TEMP/pipelock-verifier" ./cmd/pipelock-verifier
+          bash deploy/wasm-verify/build.sh "$RUNNER_TEMP/receipt-v3-wasm"
+
+      - name: Install TypeScript verifier from its tarball
+        working-directory: sdk/verifiers/ts
+        run: |
+          npm ci
+          npm pack --json --pack-destination "$RUNNER_TEMP" > "$RUNNER_TEMP/receipt-v3-npm-pack.json"
+          node ../../conformance/receipt-v3-npm-lock.cjs package-lock.json \
+            "$RUNNER_TEMP/receipt-v3-npm-pack.json" "$RUNNER_TEMP/receipt-v3-npm"
+          npm ci --offline --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/receipt-v3-npm"
+
+      - name: Install Rust verifier
+        run: cargo install --locked --path sdk/verifiers/rust --root "$RUNNER_TEMP/receipt-v3-cargo"
+
+      - name: Build and install Python verifier wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/receipt-v3-venv"
+          python="$RUNNER_TEMP/receipt-v3-venv/bin/python"
+          "$python" -m pip install --require-hashes -r sdk/conformance/pyverify-requirements.txt
+          "$python" -m pip wheel --no-deps --no-build-isolation \
+            --wheel-dir "$RUNNER_TEMP/receipt-v3-wheels" ./sdk/verifiers/python
+          wheels=("$RUNNER_TEMP"/receipt-v3-wheels/pipelock_aarp_verifier_py-*.whl)
+          test "${#wheels[@]}" -eq 1
+          digest="$(sha256sum "${wheels[0]}")"
+          printf '%s --hash=sha256:%s\n' "${wheels[0]}" "${digest%% *}" > "$RUNNER_TEMP/receipt-v3-wheel.txt"
+          "$python" -m pip install --no-deps --require-hashes -r "$RUNNER_TEMP/receipt-v3-wheel.txt"
+          "$python" -m pip check
+
+      - name: Check packaged receipt v3 registries
+        run: |
+          "$RUNNER_TEMP/receipt-v3-venv/bin/python" sdk/conformance/check_receipt_v3_registries.py \
+            "$RUNNER_TEMP/receipt-v3-npm/node_modules/@pipelock/verifier-ts/dist/src/v3/registry.json"
+
+      - name: Test receipt v3 gate mechanics
+        run: python3 -m unittest discover -s sdk/conformance -p 'test_receipt_v3_gate.py'
+
+      - name: Verify receipt v3 projections and document order
+        env:
+          GO_V3: ${{ runner.temp }}/pipelock-verifier
+          WASM_V3: node deploy/wasm-verify/v3-cli.js ${{ runner.temp }}/receipt-v3-wasm
+          TS_V3: ${{ runner.temp }}/receipt-v3-npm/node_modules/.bin/pipelock-verifier-ts
+          RUST_V3: ${{ runner.temp }}/receipt-v3-cargo/bin/pipelock-verifier-rs
+          PY_V3: ${{ runner.temp }}/receipt-v3-venv/bin/python -I -m pipelock_aarp_verify
+          REQUIRE_ALL_LANES: '1'
+        run: bash sdk/conformance/receipt-v3-gate.sh
+
+  # Cross-language AARP gate: builds all four AARP reference verifiers (Go,
+  # TypeScript, Rust, Python) and runs them over the AARP assurance-envelope
+  # hostile corpus under sdk/conformance/testdata/aarp-corpus. It fails if the
+  # four verifiers disagree on a fixture's comparable appraisal (a cross-language
+  # claim-inflation differential) or if any verifier fails to reject a fatal
+  # fixture. The Python verifier here is the in-repo sdk/verifiers/python package
+  # (distinct from the external v1 pyverify repo used by the conformance job).
+  #
+  # Security note: no run: step consumes untrusted github.event.* input.
+  aarp-conformance:
+    name: AARP cross-language gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout pipelock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: sdk/verifiers/ts/package-lock.json
+
+      - name: Set up Rust 1.95.0
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup default 1.95.0
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Build Go AARP verifier
+        run: go build -o "$RUNNER_TEMP/pipelock-verifier" ./cmd/pipelock-verifier
+
+      - name: Build TypeScript verifier
+        working-directory: sdk/verifiers/ts
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Rust verifier
+        working-directory: sdk/verifiers/rust
+        run: cargo build --release
+
+      - name: Install Python AARP verifier dependencies (hash-pinned)
+        working-directory: sdk/verifiers/python
+        # Scorecard Pinned-Dependencies: every dependency installed here is
+        # locked with --require-hashes. The verifier package itself is NOT
+        # pip-installed: a local `pip install .` cannot be hash-pinned, so
+        # Scorecard flags it on every run regardless of --no-deps. Instead the
+        # pure-Python package is run from its pinned checkout via PYTHONPATH in
+        # the conformance gate below, so no unpinned install command ever runs.
+        run: pip install --require-hashes -r requirements.txt
+
+      - name: Python EvidenceReceipt v2 span smoke
+        working-directory: sdk/verifiers/python
+        run: |
+          PYTHONPATH=src python -m pipelock_aarp_verify receipt \
+            ../../../internal/contract/testdata/golden/valid_evidence_receipt_proxy_decision_with_spans.json \
+            --key d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a \
+            --json > "$RUNNER_TEMP/python-v2-receipt.json"
+          python - "$RUNNER_TEMP/python-v2-receipt.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              report = json.load(fh)
+          if report.get("valid") is not True:
+              raise SystemExit(f"Python v2 receipt verifier failed: {report}")
+          PY
+
+      - name: Python receipt-chain ext link smoke
+        working-directory: sdk/verifiers/python
+        # The pytest suite is not run in CI, so pin the ext link-hash contract
+        # here: the Go-generated ext chain must verify with the Go root hash,
+        # and the copy whose linked ext bytes were edited must be rejected.
+        # The fixture's session is not a per-run session, so its close cannot
+        # prove the end; --allow-prefix keeps this check on the link bytes.
+        run: |
+          KEY=$(python -c 'import json; print(json.load(open("../../conformance/testdata/test-key.json"))["public_key_hex"])')
+          PYTHONPATH=src python -m pipelock_aarp_verify receipt \
+            ../../conformance/testdata/g1-ext-chain.jsonl --chain --key "$KEY" \
+            --allow-prefix --json > "$RUNNER_TEMP/python-ext-chain.json"
+          if PYTHONPATH=src python -m pipelock_aarp_verify receipt \
+            ../../conformance/testdata/g1-ext-tampered-invalid.jsonl --chain --key "$KEY" \
+            --json > "$RUNNER_TEMP/python-ext-tampered.json"; then
+            echo "Python verifier accepted a chain with edited ext link bytes" >&2
+            exit 1
+          fi
+          python - "$RUNNER_TEMP/python-ext-chain.json" "$RUNNER_TEMP/python-ext-tampered.json" <<'PY'
+          import json
+          import sys
+
+          want_root = "19805bc704923ef6a602abdfa3dc4982134997a69e3fff7a627b3f1805511d1b"
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              valid = json.load(fh)
+          if valid.get("valid") is not True or valid.get("root_hash") != want_root:
+              raise SystemExit(f"Python ext chain verification diverged: {valid}")
+          with open(sys.argv[2], encoding="utf-8") as fh:
+              tampered = json.load(fh)
+          if tampered.get("valid") is not False or tampered.get("broken_at_seq") != 1:
+              raise SystemExit(f"Python ext tamper not rejected at seq 1: {tampered}")
+          PY
+
+      - name: Run AARP cross-language gate
+        env:
+          # All four verifiers implement --svid; require four-way agreement on the
+          # svid/ attestation corpus too (default-on in the gate; explicit here so
+          # the CI surface documents the requirement).
+          AARP_GATE_INCLUDE_SVID: 1
+          GO_AARP: ${{ runner.temp }}/pipelock-verifier aarp
+          TS_AARP: node ${{ github.workspace }}/sdk/verifiers/ts/dist/src/cli.js aarp
+          RUST_AARP: ${{ github.workspace }}/sdk/verifiers/rust/target/release/pipelock-verifier-rs aarp
+          PYTHONPATH: ${{ github.workspace }}/sdk/verifiers/python/src
+          PY_AARP: python -m pipelock_aarp_verify aarp
+        run: |
+          bash sdk/conformance/aarp-corpus-gate.sh
+          python sdk/conformance/key-artifact-gate.py
+
+  # A pull request checkout is the merge commit, so its first parent is the
+  # base. A main push compares with the previous tip, and only after that
+  # value is checked to be a commit id.
+  verifier-source-drift:
+    name: Verifier source drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pipelock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fail source drift that does not bump the verifier packages
+        env:
+          DRIFT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            read -r -a parents <<< "$(git rev-list --parents -n 1 HEAD)"
+            if [ "${#parents[@]}" -lt 3 ]; then
+              echo "pull request checkout is not a merge commit" >&2
+              exit 1
+            fi
+            base="${parents[1]}"
+          else
+            if ! [[ "${DRIFT_BEFORE:-}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "push base is not a commit id" >&2
+              exit 1
+            fi
+            base="$DRIFT_BEFORE"
+          fi
+          git cat-file -e "${base}^{commit}"
+          # Source contradictions (2) and all other nonzero exits fail this job.
+          scripts/release-verifier-install-gate.sh --source-drift-only --base "$base"
+
+  # Containment direct-egress conformance gate: packages pipelock's
+  # `contain verify` direct-egress probes (probe 8 — pipelock-agent must NOT
+  # reach the internet directly; probe 9 — the operator must still reach it) as
+  # a publishable conformance artifact and proves the egress-denied test is
+  # real. The gate runs the Go conformance test over the fixture pairs under
+  # sdk/conformance/testdata/containment, then asserts the must-fail property by
+  # temporarily marking the leaked-egress fixture as expected-pass and
+  # confirming the test then fails. Entirely offline — no real network, sudo,
+  # curl, or nftables. The probes run against a canned command-runner built
+  # from the fixtures.
+  #
+  # Security note: no run: step consumes untrusted github.event.* input.
+  containment-conformance:
+    name: Containment direct-egress gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pipelock
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: '1.27'
+
+      - name: Run containment direct-egress conformance gate
+        run: bash sdk/conformance/containment-gate.sh
