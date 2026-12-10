@@ -52,6 +52,14 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, resp)
 }
 
+func (s *Server) handleAuthConfig(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"demo_mode":          s.cfg.DemoMode,
+		"demo_code_required": s.cfg.DemoMode && s.authSvc.DemoCodeRequired(),
+		"llm_configured":     s.runner.LLMConfigured(),
+	})
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email      string `json:"email"`

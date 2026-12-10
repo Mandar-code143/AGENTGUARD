@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { ShieldCheck, Lock, Eye, CheckCircle2, KeyRound, ArrowRight } from 'lucide-react';
 import { api } from '../api';
 
@@ -7,11 +7,11 @@ interface Props {
 }
 
 const DEMO_PERSONAS = [
-  { email: 'secops@acme-demo.internal', label: 'Priya Nair — Security Admin (Full Governance)', role: 'SECURITY_ADMIN' },
-  { email: 'approver@acme-demo.internal', label: 'Rohan Kapoor — Approver (Approve/Reject Queue)', role: 'APPROVER' },
-  { email: 'operator@acme-demo.internal', label: 'Neha Kulkarni — Agent Operator (Cannot Self-Approve)', role: 'AGENT_OPERATOR' },
-  { email: 'auditor@acme-demo.internal', label: 'Vikram Rao — Auditor (Read-Only + Verify)', role: 'AUDITOR' },
-  { email: 'admin@acme-demo.internal', label: 'Aarav Mehta — Organization Admin', role: 'ORGANIZATION_ADMIN' },
+  { email: 'secops@acme-demo.internal', label: 'Priya Nair — Security Admin (Full Governance)', short: 'Security Admin', role: 'SECURITY_ADMIN' },
+  { email: 'approver@acme-demo.internal', label: 'Rohan Kapoor — Approver (Approve/Reject Queue)', short: 'Approver', role: 'APPROVER' },
+  { email: 'operator@acme-demo.internal', label: 'Neha Kulkarni — Agent Operator (Cannot Self-Approve)', short: 'Agent Operator', role: 'AGENT_OPERATOR' },
+  { email: 'auditor@acme-demo.internal', label: 'Vikram Rao — Auditor (Read-Only + Verify)', short: 'Auditor', role: 'AUDITOR' },
+  { email: 'admin@acme-demo.internal', label: 'Aarav Mehta — Organization Admin', short: 'Org Admin', role: 'ORGANIZATION_ADMIN' },
 ];
 
 export function LoginPage({ onSuccess }: Props) {
@@ -19,19 +19,49 @@ export function LoginPage({ onSuccess }: Props) {
   const [email, setEmail] = useState(DEMO_PERSONAS[0].email);
   const [password, setPassword] = useState('');
   const [accessCode, setAccessCode] = useState('');
+  const [demoMode, setDemoMode] = useState(true);
+  const [demoCodeRequired, setDemoCodeRequired] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
+  useEffect(() => {
+    api
+      .authConfig()
+      .then((cfg) => {
+        setDemoMode(cfg.demo_mode);
+        setDemoCodeRequired(cfg.demo_code_required);
+        if (!cfg.demo_mode) {
+          setMode('password');
+        }
+      })
+      .catch(() => {
+        // fallback to default state
+      });
+  }, []);
+
+  async function loginWithDemo(targetEmail: string) {
     setError('');
     setLoading(true);
     try {
-      if (mode === 'demo') {
-        await api.login({ email, access_code: accessCode });
-      } else {
-        await api.login({ email, password });
-      }
+      await api.login({ email: targetEmail, access_code: accessCode });
+      onSuccess();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Authentication failed');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (mode === 'demo') {
+      await loginWithDemo(email);
+      return;
+    }
+    setError('');
+    setLoading(true);
+    try {
+      await api.login({ email, password });
       onSuccess();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed');
@@ -105,25 +135,27 @@ export function LoginPage({ onSuccess }: Props) {
             <KeyRound className="w-5 h-5 text-sky-400" />
           </div>
 
-          <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-950 p-1 border border-slate-800 mb-6">
-            <button
-              type="button"
-              onClick={() => { setMode('demo'); setError(''); }}
-              className={`rounded-md py-1.5 text-xs font-semibold transition ${mode === 'demo' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-            >
-              Demo Role Access
-            </button>
-            <button
-              type="button"
-              onClick={() => { setMode('password'); setError(''); }}
-              className={`rounded-md py-1.5 text-xs font-semibold transition ${mode === 'password' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
-            >
-              Email & Password
-            </button>
-          </div>
+          {demoMode && (
+            <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-950 p-1 border border-slate-800 mb-6">
+              <button
+                type="button"
+                onClick={() => { setMode('demo'); setError(''); }}
+                className={`rounded-md py-1.5 text-xs font-semibold transition ${mode === 'demo' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+              >
+                Demo Role Access
+              </button>
+              <button
+                type="button"
+                onClick={() => { setMode('password'); setError(''); }}
+                className={`rounded-md py-1.5 text-xs font-semibold transition ${mode === 'password' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-200'}`}
+              >
+                Email & Password
+              </button>
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {mode === 'demo' ? (
+            {mode === 'demo' && demoMode ? (
               <>
                 <div>
                   <label className="block text-xs font-medium text-slate-300 mb-1.5">Select Demonstration Persona</label>
@@ -139,16 +171,26 @@ export function LoginPage({ onSuccess }: Props) {
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">Demo Access Code (if configured by deployment owner)</label>
-                  <input
-                    type="password"
-                    value={accessCode}
-                    onChange={(e) => setAccessCode(e.target.value)}
-                    placeholder="Leave blank in open local demo mode"
-                    className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
-                  />
-                </div>
+
+                {demoCodeRequired ? (
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Demo Access Code <span className="text-amber-300">(Configured on Server)</span>
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      value={accessCode}
+                      onChange={(e) => setAccessCode(e.target.value)}
+                      placeholder="Enter server DEMO_ACCESS_CODE"
+                      className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
+                    />
+                  </div>
+                ) : (
+                  <div className="rounded-lg bg-emerald-500/10 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-300">
+                    Open Demo Mode active — no password or access code required. Click below to sign in immediately.
+                  </div>
+                )}
               </>
             ) : (
               <>
@@ -172,6 +214,11 @@ export function LoginPage({ onSuccess }: Props) {
                     className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
                   />
                 </div>
+                {demoMode && !demoCodeRequired && (
+                  <div className="text-[11px] text-slate-400">
+                    Default local demo password: <span className="font-mono text-slate-200">AgentGuard#Demo2026</span>
+                  </div>
+                )}
               </>
             )}
 
@@ -190,6 +237,25 @@ export function LoginPage({ onSuccess }: Props) {
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
+
+          {mode === 'demo' && demoMode && !demoCodeRequired && (
+            <div className="mt-4 pt-4 border-t border-slate-800/80">
+              <div className="text-[11px] text-slate-400 mb-2">One-Click Role Shortcuts:</div>
+              <div className="flex flex-wrap gap-1.5">
+                {DEMO_PERSONAS.slice(0, 4).map((p) => (
+                  <button
+                    key={p.email}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void loginWithDemo(p.email)}
+                    className="rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition cursor-pointer"
+                  >
+                    {p.short}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <p className="mt-5 text-[11px] text-slate-500 leading-relaxed">
             Tip: To test separation of duties (Scenario 4), initiate a CRM update as <strong>Agent Operator</strong> or <strong>Security Admin</strong>, then sign in as <strong>Approver</strong> to authorize it. Self-approval is strictly blocked.

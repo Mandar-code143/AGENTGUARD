@@ -77,6 +77,9 @@ async function request<T>(path: string, init: RequestInit = {}, retries = 2): Pr
 }
 
 export const api = {
+  authConfig: () =>
+    request<{ demo_mode: boolean; demo_code_required: boolean; llm_configured: boolean }>('/api/v1/auth/config'),
+
   login: async (payload: { email: string; password?: string; access_code?: string }) => {
     const res = await request<{
       user: MeResponse['user'];

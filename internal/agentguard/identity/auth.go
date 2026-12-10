@@ -135,6 +135,11 @@ func NewService(store *storage.Store, cfg Config) (*Service, error) {
 	}, nil
 }
 
+// DemoCodeRequired reports whether DEMO_ACCESS_CODE is configured on the server.
+func (s *Service) DemoCodeRequired() bool {
+	return s.demoAccessCode != ""
+}
+
 // AuthenticatePassword verifies email + password against the stored bcrypt hash.
 func (s *Service) AuthenticatePassword(ctx context.Context, email, password string) (models.AuthContext, string, string, error) {
 	u, err := s.store.GetUserByEmail(ctx, strings.TrimSpace(email))
