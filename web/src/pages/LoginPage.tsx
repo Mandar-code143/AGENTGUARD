@@ -35,7 +35,7 @@ export function LoginPage({ onSuccess }: Props) {
         }
       })
       .catch(() => {
-        // fallback to default state
+        setError('Backend API is not reachable on port 8080. Start the Go server (go run ./cmd/agentguard) or open http://localhost:8080 once running.');
       });
   }, []);
 
